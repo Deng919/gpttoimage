@@ -132,8 +132,104 @@ function Remove-GptToImageManagedBlock {
     return $withoutManaged.TrimEnd("`n") + "`n"
 }
 
+function New-GptToImageBridgeManifest {
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
+        [string]$Version
+    )
+
+    $manifest = [ordered]@{
+        name = 'gpttoimage-runtime'
+        private = $true
+        dependencies = [ordered]@{
+            'chatgpt-bridge' = $Version
+        }
+    }
+
+    return $manifest | ConvertTo-Json -Depth 4
+}
+
+function Write-GptToImageUtf8NoBom {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [AllowEmptyString()][string]$Content
+    )
+
+    $parent = Split-Path -Parent $Path
+    if (-not [string]::IsNullOrWhiteSpace($parent)) {
+        [void][IO.Directory]::CreateDirectory($parent)
+    }
+
+    [IO.File]::WriteAllText($Path, $Content, (New-Object Text.UTF8Encoding($false)))
+}
+
+function Backup-GptToImageFile {
+    param(
+        [Parameter(Mandatory)][string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+
+    $source = (Get-Item -LiteralPath $Path -ErrorAction Stop).FullName
+    $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $backup = "$source.gpttoimage-$timestamp.bak"
+    Copy-Item -LiteralPath $source -Destination $backup -ErrorAction Stop
+    return $backup
+}
+
+function Resolve-GptToImageExecutable {
+    param(
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    $command = Get-Command -Name $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $command) {
+        throw "Required executable not found: $Name"
+    }
+
+    return $command.Source
+}
+
+function Invoke-GptToImageProcess {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [string]$WorkingDirectory
+    )
+
+    $pushedLocation = $false
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+            Push-Location -LiteralPath $WorkingDirectory -ErrorAction Stop
+            $pushedLocation = $true
+        }
+
+        $output = & $FilePath @ArgumentList
+        $exitCode = $LASTEXITCODE
+    }
+    finally {
+        if ($pushedLocation) {
+            Pop-Location
+        }
+    }
+
+    if ($exitCode -ne 0) {
+        throw "Process failed with exit code ${exitCode}: $FilePath $($ArgumentList -join ' ')"
+    }
+
+    return $output
+}
+
 Export-ModuleMember -Function @(
     'New-GptToImageManagedBlock'
     'Set-GptToImageManagedBlock'
     'Remove-GptToImageManagedBlock'
+    'New-GptToImageBridgeManifest'
+    'Write-GptToImageUtf8NoBom'
+    'Backup-GptToImageFile'
+    'Resolve-GptToImageExecutable'
+    'Invoke-GptToImageProcess'
 )

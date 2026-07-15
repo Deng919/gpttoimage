@@ -238,6 +238,59 @@ Invoke-Test 'Set and Remove reject malformed marker pairs' {
     } 'Remove must reject a lone end marker'
 }
 
+Invoke-Test 'Bridge manifest pins an exact validated version' {
+    $manifest = New-GptToImageBridgeManifest -Version '0.3.0'
+    $parsed = $manifest | ConvertFrom-Json
+
+    Assert-Equal 'gpttoimage-runtime' $parsed.name 'runtime package name must be stable'
+    Assert-True ([bool]$parsed.private) 'runtime package must be private'
+    Assert-Equal '0.3.0' $parsed.dependencies.'chatgpt-bridge' 'bridge version must be exact'
+    Assert-Throws {
+        New-GptToImageBridgeManifest -Version 'latest'
+    } 'floating versions must be rejected'
+}
+
+Invoke-Test 'UTF-8 writer omits BOM and backup preserves bytes' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-' + [guid]::NewGuid())
+    try {
+        $config = Join-Path $root 'nested\config.toml'
+        Write-GptToImageUtf8NoBom -Path $config -Content "中文配置`n"
+        $bytes = [IO.File]::ReadAllBytes($config)
+        Assert-True ($bytes.Length -gt 3) 'UTF-8 file must contain data'
+        Assert-True (-not ($bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191)) 'UTF-8 file must not contain BOM'
+        Assert-Equal "中文配置`n" ([IO.File]::ReadAllText($config, [Text.Encoding]::UTF8)) 'written content must round-trip'
+
+        $backup = Backup-GptToImageFile -Path $config
+        Assert-True (Test-Path -LiteralPath $backup -PathType Leaf) 'backup must exist'
+        Assert-Equal ([Convert]::ToBase64String($bytes)) ([Convert]::ToBase64String([IO.File]::ReadAllBytes($backup))) 'backup bytes must match source'
+        Assert-True ($backup -match '\.gpttoimage-\d{8}-\d{6}-\d{3}\.bak$') 'backup name must contain a sortable timestamp'
+    }
+    finally {
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
+Invoke-Test 'Executable resolution and process invocation are controlled' {
+    $powershellPath = Resolve-GptToImageExecutable -Name 'powershell.exe'
+    Assert-True (Test-Path -LiteralPath $powershellPath -PathType Leaf) 'resolved executable must exist'
+    Assert-Throws {
+        Resolve-GptToImageExecutable -Name 'gpttoimage-command-that-does-not-exist.exe'
+    } 'missing executable must throw'
+
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-process-' + [guid]::NewGuid())
+    try {
+        New-Item -ItemType Directory -Path $root | Out-Null
+        $actualDirectory = (Invoke-GptToImageProcess -FilePath $env:ComSpec -ArgumentList @('/d', '/c', 'cd') -WorkingDirectory $root | Out-String).Trim()
+        Assert-Equal ([IO.Path]::GetFullPath($root).TrimEnd('\')) ([IO.Path]::GetFullPath($actualDirectory).TrimEnd('\')) 'process must run in requested directory'
+        Assert-Throws {
+            Invoke-GptToImageProcess -FilePath $env:ComSpec -ArgumentList @('/d', '/c', 'exit 7')
+        } 'nonzero process exit must throw'
+    }
+    finally {
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
 Write-Host "Summary: $script:Passed passed, $script:Failed failed"
 if ($script:Failed -gt 0) {
     exit 1
