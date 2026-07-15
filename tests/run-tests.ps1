@@ -110,6 +110,17 @@ Invoke-Test 'New managed block escapes a double quote in a Chinese path' {
     Assert-True ($block.Contains('D:\\AI 项目\\chatgpt-bridge\\cli.js')) 'Chinese path text must be preserved'
 }
 
+Invoke-Test 'New managed block TOML-escapes all prohibited control characters' {
+    $nodePath = 'C:\prefix' +
+        ([char]0x08) + ([char]0x09) + ([char]0x0A) + ([char]0x0C) + ([char]0x0D) +
+        ([char]0x00) + ([char]0x01) + ([char]0x0B) + ([char]0x1F) + ([char]0x7F) +
+        '"\node.exe'
+    $block = New-GptToImageManagedBlock -NodePath $nodePath -CliPath 'D:\bridge\cli.js'
+    $commandLine = $block -split "`n" | Where-Object { $_ -like 'command = *' }
+
+    Assert-Equal 'command = "C:\\prefix\b\t\n\f\r\u0000\u0001\u000B\u001F\u007F\"\\node.exe"' $commandLine 'TOML basic strings must escape short and Unicode control characters'
+}
+
 Invoke-Test 'Set adds exactly one managed block to empty config' {
     $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath 'D:\bridge\cli.js'
     $actual = Set-GptToImageManagedBlock -ConfigText '' -ManagedBlock $block
@@ -161,6 +172,17 @@ Invoke-Test 'Set rejects an unmanaged same-name section outside a valid block' {
     Assert-Throws {
         Set-GptToImageManagedBlock -ConfigText $config -ManagedBlock $block
     } 'unmanaged same-name section must be rejected even when a managed block exists'
+}
+
+Invoke-Test 'Set rejects commented unmanaged table headers with surrounding whitespace' {
+    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath 'D:\bridge\cli.js'
+
+    Assert-Throws {
+        Set-GptToImageManagedBlock -ConfigText "[mcp_servers.chatgpt_bridge] # user-owned`ncommand = 'other'`n" -ManagedBlock $block
+    } 'trailing TOML comments must not hide an unmanaged same-name section'
+    Assert-Throws {
+        Set-GptToImageManagedBlock -ConfigText " `t[mcp_servers.chatgpt_bridge] `t # user-owned`ncommand = 'other'`n" -ManagedBlock $block
+    } 'surrounding spaces and tabs must not hide an unmanaged same-name section'
 }
 
 Invoke-Test 'Set and Remove reject multiple managed blocks' {

@@ -6,7 +6,26 @@ function ConvertTo-GptToImageTomlString {
         [Parameter(Mandatory)][string]$Value
     )
 
-    return $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n')
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($character in $Value.ToCharArray()) {
+        $codePoint = [int]$character
+        if ($codePoint -eq 0x08) { [void]$builder.Append('\b'); continue }
+        if ($codePoint -eq 0x09) { [void]$builder.Append('\t'); continue }
+        if ($codePoint -eq 0x0A) { [void]$builder.Append('\n'); continue }
+        if ($codePoint -eq 0x0C) { [void]$builder.Append('\f'); continue }
+        if ($codePoint -eq 0x0D) { [void]$builder.Append('\r'); continue }
+        if ($codePoint -eq 0x22) { [void]$builder.Append('\"'); continue }
+        if ($codePoint -eq 0x5C) { [void]$builder.Append('\\'); continue }
+
+        if (($codePoint -ge 0x00 -and $codePoint -le 0x1F) -or $codePoint -eq 0x7F) {
+            [void]$builder.Append(('\u{0:X4}' -f $codePoint))
+            continue
+        }
+
+        [void]$builder.Append($character)
+    }
+
+    return $builder.ToString()
 }
 
 function ConvertTo-GptToImageLf {
@@ -83,7 +102,7 @@ function Set-GptToImageManagedBlock {
         $withoutManaged = $normalizedConfig.Remove($managedMatch.Index, $managedMatch.Length)
     }
 
-    if ($withoutManaged -match '(?m)^[ \t]*\[mcp_servers\.chatgpt_bridge\][ \t]*$') {
+    if ($withoutManaged -match '(?m)^[ \t]*\[mcp_servers\.chatgpt_bridge\][ \t]*(?:#[^\n]*)?$') {
         throw 'Codex config contains an unmanaged [mcp_servers.chatgpt_bridge] section.'
     }
 
