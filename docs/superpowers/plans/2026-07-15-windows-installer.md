@@ -537,7 +537,7 @@ Use a newly created temp root and fixture executables, then run install, repeat 
 ```powershell
 git status --short
 git ls-files
-git grep -n -E "(access[_-]?token|refresh[_-]?token|Authorization: Bearer|sk-[A-Za-z0-9])"
+git grep -n -E "(access[_-]?t[o]ken|refresh[_-]?t[o]ken|Authorization:[ ]B[e]arer|s[k]-[A-Za-z0-9])"
 git log --oneline --decorate -10
 ```
 
