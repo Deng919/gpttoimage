@@ -1,0 +1,14 @@
+{
+  "name": "gpttoimage",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Windows installer that connects chatgpt-bridge to Codex MCP",
+  "license": "MIT",
+  "scripts": {
+    "test": "powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-tests.ps1",
+    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File ./verify.ps1"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
