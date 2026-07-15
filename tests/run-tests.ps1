@@ -291,6 +291,43 @@ Invoke-Test 'Executable resolution and process invocation are controlled' {
     }
 }
 
+Invoke-Test 'MCP verifier accepts exactly the required tools' {
+    $node = Resolve-GptToImageExecutable -Name 'node.exe'
+    $verifier = Join-Path $repoRoot 'scripts\verify-mcp.mjs'
+    $fake = Join-Path $repoRoot 'tests\fixtures\fake-mcp.mjs'
+
+    $output = & $node $verifier --node $node --cli $fake --timeout 5000 2>&1 | Out-String
+    Assert-Equal 0 $LASTEXITCODE 'valid MCP server must verify'
+    Assert-True ($output.Contains('"ok":true')) 'success output must be machine-readable JSON'
+    Assert-True ($output.Contains('"generate_image"')) 'success output must list generate_image'
+    Assert-True ($output.Contains('"chat"')) 'success output must list chat'
+    Assert-True ($output.Contains('"health"')) 'success output must list health'
+}
+
+Invoke-Test 'MCP verifier rejects missing tools, timeout, and early exit' {
+    $node = Resolve-GptToImageExecutable -Name 'node.exe'
+    $verifier = Join-Path $repoRoot 'scripts\verify-mcp.mjs'
+    $fake = Join-Path $repoRoot 'tests\fixtures\fake-mcp.mjs'
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $missingOutput = & $node $verifier --node $node --cli $fake --timeout 5000 --server-arg=--missing-tool 2>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) 'missing required tool must fail'
+        Assert-True ($missingOutput.Contains('health')) 'missing-tool error must identify health'
+
+        $timeoutOutput = & $node $verifier --node $node --cli $fake --timeout 100 --server-arg=--hang 2>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) 'unresponsive MCP server must time out'
+        Assert-True ($timeoutOutput -match '(?i)timed out|timeout') 'timeout error must be actionable'
+
+        $exitOutput = & $node $verifier --node $node --cli $fake --timeout 5000 --server-arg=--exit-early 2>&1 | Out-String
+        Assert-True ($LASTEXITCODE -ne 0) 'early MCP process exit must fail'
+        Assert-True ($exitOutput -match '(?i)exit') 'early-exit error must be actionable'
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+}
+
 Write-Host "Summary: $script:Passed passed, $script:Failed failed"
 if ($script:Failed -gt 0) {
     exit 1
