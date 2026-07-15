@@ -464,6 +464,124 @@ Invoke-Test 'Installer restores original config after MCP verification failure' 
     }
 }
 
+Invoke-Test 'Verifier is read-only and detects broken installations' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-verify-' + [guid]::NewGuid())
+    try {
+        $installDir = Join-Path $root 'AI 项目\runtime'
+        $codexHome = Join-Path $root 'codex home'
+        $configPath = Join-Path $codexHome 'config.toml'
+        $cliPath = Join-Path $installDir 'node_modules\chatgpt-bridge\dist\cli.js'
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $cliPath)) | Out-Null
+        [IO.Directory]::CreateDirectory($codexHome) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'tests\fixtures\fake-mcp.mjs') -Destination $cliPath
+        Write-GptToImageUtf8NoBom -Path (Join-Path $installDir 'package.json') -Content ((New-GptToImageBridgeManifest -Version '0.3.0') + "`n")
+        $node = Resolve-GptToImageExecutable -Name 'node.exe'
+        $block = New-GptToImageManagedBlock -NodePath $node -CliPath $cliPath
+        Write-GptToImageUtf8NoBom -Path $configPath -Content ("[features]`nnode_repl = true`n`n$block`n")
+        $beforeHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
+        $beforeWrite = (Get-Item -LiteralPath $configPath).LastWriteTimeUtc
+        $verifier = Join-Path $repoRoot 'verify.ps1'
+
+        $output = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
+        Assert-Equal 0 $LASTEXITCODE 'valid isolated installation must verify'
+        Assert-True ($output.Contains('generate_image')) 'verification output must show MCP tools'
+        Assert-Equal $beforeHash (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash 'verification must not change config bytes'
+        Assert-Equal $beforeWrite (Get-Item -LiteralPath $configPath).LastWriteTimeUtc 'verification must not touch config timestamp'
+
+        Write-GptToImageUtf8NoBom -Path $configPath -Content ("$block`n`n$block`n")
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $duplicateOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
+        $duplicateExit = $LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+        Assert-True ($duplicateExit -ne 0) 'duplicate managed blocks must fail verification'
+        Assert-True ($duplicateOutput -match '(?i)multiple|exactly one') 'duplicate-block error must be actionable'
+
+        Write-GptToImageUtf8NoBom -Path $configPath -Content ("$block`n")
+        Remove-Item -LiteralPath $cliPath -Force
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $missingOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
+        $missingExit = $LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+        Assert-True ($missingExit -ne 0) 'missing bridge CLI must fail verification'
+        Assert-True ($missingOutput -match '(?i)CLI|not found|missing') 'missing-CLI error must be actionable'
+    }
+    finally {
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
+Invoke-Test 'Uninstaller removes only managed state and is idempotent' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-uninstall-' + [guid]::NewGuid())
+    try {
+        $installDir = Join-Path $root 'gpttoimage\chatgpt-bridge'
+        $codexHome = Join-Path $root 'codex'
+        $configPath = Join-Path $codexHome 'config.toml'
+        [IO.Directory]::CreateDirectory($installDir) | Out-Null
+        [IO.Directory]::CreateDirectory($codexHome) | Out-Null
+        Write-GptToImageUtf8NoBom -Path (Join-Path $installDir 'keep.txt') -Content 'installed'
+        $node = Resolve-GptToImageExecutable -Name 'node.exe'
+        $cliPath = Join-Path $installDir 'node_modules\chatgpt-bridge\dist\cli.js'
+        $block = New-GptToImageManagedBlock -NodePath $node -CliPath $cliPath
+        $unrelated = "[features]`nnode_repl = true`n"
+        Write-GptToImageUtf8NoBom -Path $configPath -Content ("$unrelated`n$block`n")
+        $uninstaller = Join-Path $repoRoot 'uninstall.ps1'
+
+        $output = & $uninstaller -InstallDir $installDir -CodexHome $codexHome -Confirm:$false 6>&1 2>&1 | Out-String
+        $after = [IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8)
+        Assert-True ($after.Contains('[features]')) 'uninstall must preserve unrelated config'
+        Assert-True (-not $after.Contains('gpttoimage managed block')) 'uninstall must remove managed block'
+        Assert-True (Test-Path -LiteralPath $installDir -PathType Container) 'default uninstall must keep installed files'
+        Assert-True ($output.Contains($configPath)) 'uninstall output must name changed config'
+
+        & $uninstaller -InstallDir $installDir -CodexHome $codexHome -Confirm:$false | Out-Null
+        Assert-Equal $after ([IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8)) 'second uninstall must not rewrite config'
+
+        Write-GptToImageUtf8NoBom -Path $configPath -Content ("$unrelated`n$block`n")
+        & $uninstaller -InstallDir $installDir -CodexHome $codexHome -RemoveFiles -Confirm:$false | Out-Null
+        Assert-True (-not (Test-Path -LiteralPath $installDir)) 'RemoveFiles must delete exact install directory'
+        Assert-True (-not ([IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8).Contains('gpttoimage managed block'))) 'RemoveFiles must also remove managed config'
+    }
+    finally {
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
+Invoke-Test 'Uninstaller WhatIf writes nothing and rejects drive roots' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-uninstall-safe-' + [guid]::NewGuid())
+    try {
+        $installDir = Join-Path $root 'gpttoimage\chatgpt-bridge'
+        $codexHome = Join-Path $root 'codex'
+        $configPath = Join-Path $codexHome 'config.toml'
+        [IO.Directory]::CreateDirectory($installDir) | Out-Null
+        [IO.Directory]::CreateDirectory($codexHome) | Out-Null
+        Write-GptToImageUtf8NoBom -Path (Join-Path $installDir 'keep.txt') -Content 'installed'
+        $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath (Join-Path $installDir 'cli.js')
+        Write-GptToImageUtf8NoBom -Path $configPath -Content ("$block`n")
+        $hash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
+        $uninstaller = Join-Path $repoRoot 'uninstall.ps1'
+
+        & $uninstaller -InstallDir $installDir -CodexHome $codexHome -RemoveFiles -WhatIf -Confirm:$false | Out-Null
+        Assert-Equal $hash (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash 'uninstall WhatIf must preserve config'
+        Assert-True (Test-Path -LiteralPath $installDir -PathType Container) 'uninstall WhatIf must preserve files'
+
+        $driveRoot = [IO.Path]::GetPathRoot($root)
+        $rootError = ''
+        try {
+            & $uninstaller -InstallDir $driveRoot -CodexHome $codexHome -RemoveFiles -Confirm:$false | Out-Null
+        }
+        catch {
+            $rootError = $_.Exception.Message
+        }
+        Assert-True (-not [string]::IsNullOrWhiteSpace($rootError)) 'drive-root deletion must be rejected'
+        Assert-True ($rootError -match '(?i)root|drive') 'drive-root rejection must be actionable'
+    }
+    finally {
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
 Write-Host "Summary: $script:Passed passed, $script:Failed failed"
 if ($script:Failed -gt 0) {
     exit 1
