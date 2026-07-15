@@ -6,7 +6,7 @@
 
 **Architecture:** PowerShell entry scripts orchestrate installation, verification, and removal while `scripts/GptToImage.psm1` owns deterministic text transforms and filesystem helpers. Codex configuration is updated through a uniquely marked TOML block with backup-and-rollback semantics. A dependency-free Node.js script performs the real stdio MCP handshake, and a dependency-free PowerShell test runner exercises pure transforms plus isolated end-to-end flows.
 
-**Tech Stack:** Windows PowerShell 5.1+, Node.js 18+, npm, CommonJS-free Node `.mjs`, Codex MCP TOML configuration, Git/GitHub.
+**Tech Stack:** Windows PowerShell 5.1+, Node.js 22+, npm, CommonJS-free Node `.mjs`, Codex MCP TOML configuration, Git/GitHub.
 
 ---
 
@@ -68,7 +68,7 @@ Create `package.json`:
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File ./verify.ps1"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   }
 }
 ```
@@ -396,7 +396,7 @@ Then execute this exact order:
 1. Import the module relative to `$PSScriptRoot`.
 2. Resolve absolute install and Codex paths and reject an empty/root install target.
 3. Resolve `node.exe` and `npm.cmd` unless explicit overrides are supplied.
-4. Require Node major version 18 or newer.
+4. Require Node major version 22 or newer, matching `chatgpt-bridge@0.3.0` package metadata.
 5. Require `$CodexHome\auth.json` unless `-SkipDoctor` is set; never read its content.
 6. Return before writes when `$WhatIfPreference` is true, while printing exact target paths.
 7. Create the install directory and write its runtime `package.json` with UTF-8 no BOM.
@@ -483,7 +483,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
-State prerequisites: Windows PowerShell 5.1+, Node 18+, npm, Codex OAuth login, ChatGPT access. Explain the restart requirement, default paths, exact dependency version, upstream ownership, personal-use risk, and that no API key is required by this wrapper.
+State prerequisites: Windows PowerShell 5.1+, Node 22+, npm, Codex OAuth login, ChatGPT access. Explain the restart requirement, default paths, exact dependency version, upstream ownership, personal-use risk, and that no API key is required by this wrapper.
 
 - [ ] **Step 2: Write the MCP API reference**
 

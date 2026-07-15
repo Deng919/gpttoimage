@@ -52,8 +52,8 @@ Invoke-VerificationCheck -Name 'Node.js executable' -Action {
         throw "Node.js executable not found: $NodePath"
     }
     $versionText = Invoke-GptToImageProcess -FilePath $script:ResolvedNodeForVerify -ArgumentList @('--version') | Select-Object -First 1
-    if ($versionText -notmatch '^v?(\d+)\.' -or [int]$Matches[1] -lt 18) {
-        throw "Node.js 18 or newer is required; found $versionText"
+    if ($versionText -notmatch '^v?(\d+)\.' -or [int]$Matches[1] -lt 22) {
+        throw "Node.js 22 or newer is required; found $versionText"
     }
     Write-Host "       $versionText at $script:ResolvedNodeForVerify"
 }

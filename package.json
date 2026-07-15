@@ -9,6 +9,6 @@
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File ./verify.ps1"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22"
   }
 }

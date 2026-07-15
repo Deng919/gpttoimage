@@ -351,6 +351,33 @@ Invoke-Test 'Installer WhatIf performs no writes' {
     }
 }
 
+Invoke-Test 'Installer and repository require the upstream Node 22 baseline' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-node-version-' + [guid]::NewGuid())
+    try {
+        $repositoryManifest = [IO.File]::ReadAllText((Join-Path $repoRoot 'package.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json
+        Assert-Equal '>=22' $repositoryManifest.engines.node 'repository metadata must match chatgpt-bridge engine requirement'
+
+        [IO.Directory]::CreateDirectory($root) | Out-Null
+        $legacyNode = Join-Path $root 'node20.cmd'
+        $fakeNpm = Join-Path $root 'npm.cmd'
+        [IO.File]::WriteAllText($legacyNode, "@echo off`r`necho v20.19.0`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+        [IO.File]::WriteAllText($fakeNpm, "@echo off`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+        $installer = Join-Path $repoRoot 'install.ps1'
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $output = & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -InstallDir (Join-Path $root 'runtime') -CodexHome (Join-Path $root 'codex') -NodePath $legacyNode -NpmPath $fakeNpm -SkipDoctor -WhatIf 2>&1 | Out-String
+        $exitCode = $LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+
+        Assert-True ($exitCode -ne 0) 'Node 20 must be rejected before installation'
+        Assert-True ($output.Contains('22')) 'Node version error must name the minimum supported major version'
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $root 'runtime'))) 'version rejection must not create install files'
+    }
+    finally {
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
 Invoke-Test 'Installer is idempotent and preserves unrelated Codex config' {
     $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-install-ok-' + [guid]::NewGuid())
     $oldFakeCli = $env:GPTTOIMAGE_TEST_FAKE_CLI

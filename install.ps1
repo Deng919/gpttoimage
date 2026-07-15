@@ -47,8 +47,8 @@ $nodeVersionText = (Invoke-GptToImageProcess -FilePath $resolvedNode -ArgumentLi
 if ($nodeVersionText -notmatch '^v?(\d+)\.') {
     throw "Unable to parse Node.js version: $nodeVersionText"
 }
-if ([int]$Matches[1] -lt 18) {
-    throw "Node.js 18 or newer is required; found $nodeVersionText"
+if ([int]$Matches[1] -lt 22) {
+    throw "Node.js 22 or newer is required; found $nodeVersionText"
 }
 
 if (-not $SkipDoctor -and -not (Test-Path -LiteralPath $authPath -PathType Leaf)) {
