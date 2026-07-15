@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 $script:Passed = 0
 $script:Failed = 0
@@ -83,6 +83,7 @@ Invoke-Test 'New managed block is exact and TOML-escapes Windows paths' {
     $block = New-GptToImageManagedBlock `
         -NodePath 'C:\Program Files\nodejs\node.exe' `
         -CliPath 'D:\AI 项目\node_modules\chatgpt-bridge\dist\cli.js'
+    $intendedChinese = ([string][char]0x9879) + ([string][char]0x76EE)
 
     $expected = @'
 # >>> gpttoimage managed block >>>
@@ -95,6 +96,7 @@ tool_timeout_sec = 300
 '@.Trim()
 
     Assert-Equal $expected $block 'managed block text must match exactly'
+    Assert-True ($block.Contains($intendedChinese)) 'parsed path must contain U+9879 U+76EE'
     Assert-Equal 1 ([regex]::Matches($block, [regex]::Escape($beginMarker)).Count) 'one begin marker expected'
     Assert-Equal 1 ([regex]::Matches($block, [regex]::Escape($endMarker)).Count) 'one end marker expected'
 }
