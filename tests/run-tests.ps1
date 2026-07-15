@@ -93,7 +93,7 @@ args = ["D:\\AI 项目\\node_modules\\chatgpt-bridge\\dist\\cli.js", "mcp"]
 startup_timeout_sec = 30
 tool_timeout_sec = 300
 # <<< gpttoimage managed block <<<
-'@.Trim()
+'@.Trim().Replace("`r`n", "`n").Replace("`r", "`n")
 
     Assert-Equal $expected $block 'managed block text must match exactly'
     Assert-True ($block.Contains($intendedChinese)) 'parsed path must contain U+9879 U+76EE'
