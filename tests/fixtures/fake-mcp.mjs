@@ -1,6 +1,7 @@
 import readline from 'node:readline';
 
 const argumentsSet = new Set(process.argv.slice(2));
+const environmentMode = process.env.GPTTOIMAGE_FAKE_MCP_MODE ?? '';
 if (argumentsSet.has('--exit-early')) {
   process.exit(9);
 }
@@ -38,7 +39,7 @@ lines.on('line', (line) => {
   }
 
   if (message.method === 'tools/list' && Object.hasOwn(message, 'id')) {
-    const listedTools = argumentsSet.has('--missing-tool')
+    const listedTools = argumentsSet.has('--missing-tool') || environmentMode === 'missing-tool'
       ? tools.filter((tool) => tool.name !== 'health')
       : tools;
     process.stdout.write(`${JSON.stringify({

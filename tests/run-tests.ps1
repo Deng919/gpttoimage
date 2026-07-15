@@ -328,6 +328,142 @@ Invoke-Test 'MCP verifier rejects missing tools, timeout, and early exit' {
     }
 }
 
+Invoke-Test 'Installer WhatIf performs no writes' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-install-whatif-' + [guid]::NewGuid())
+    try {
+        $installDir = Join-Path $root 'AI 项目\runtime'
+        $codexHome = Join-Path $root 'codex home'
+        $fakeNpm = Join-Path $root 'fake-npm.cmd'
+        [IO.Directory]::CreateDirectory($root) | Out-Null
+        [IO.File]::WriteAllText($fakeNpm, "@echo off`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+        $node = Resolve-GptToImageExecutable -Name 'node.exe'
+        $installer = Join-Path $repoRoot 'install.ps1'
+
+        $output = & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -InstallDir $installDir -CodexHome $codexHome -NodePath $node -NpmPath $fakeNpm -SkipDoctor -WhatIf 2>&1 | Out-String
+        Assert-Equal 0 $LASTEXITCODE 'WhatIf must succeed'
+        Assert-True (-not (Test-Path -LiteralPath $installDir)) 'WhatIf must not create install directory'
+        Assert-True (-not (Test-Path -LiteralPath $codexHome)) 'WhatIf must not create Codex directory'
+        Assert-True ($output.Contains($installDir)) 'WhatIf output must name install target'
+        Assert-True ($output.Contains((Join-Path $codexHome 'config.toml'))) 'WhatIf output must name config target'
+    }
+    finally {
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
+Invoke-Test 'Installer is idempotent and preserves unrelated Codex config' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-install-ok-' + [guid]::NewGuid())
+    $oldFakeCli = $env:GPTTOIMAGE_TEST_FAKE_CLI
+    $oldMode = $env:GPTTOIMAGE_FAKE_MCP_MODE
+    try {
+        $installDir = Join-Path $root 'AI 项目\runtime'
+        $codexHome = Join-Path $root 'codex home'
+        $fakeNpm = Join-Path $root 'fake-npm.cmd'
+        $configPath = Join-Path $codexHome 'config.toml'
+        [IO.Directory]::CreateDirectory($codexHome) | Out-Null
+        [IO.File]::WriteAllText($configPath, "[features]`nnode_repl = true`n", (New-Object Text.UTF8Encoding($false)))
+        $fakeNpmBody = @'
+@echo off
+mkdir "node_modules\chatgpt-bridge\dist" 2>nul
+copy /y "%GPTTOIMAGE_TEST_FAKE_CLI%" "node_modules\chatgpt-bridge\dist\cli.js" >nul
+if errorlevel 1 exit /b 8
+echo {"lockfileVersion":3} > package-lock.json
+exit /b 0
+'@
+        [IO.File]::WriteAllText($fakeNpm, $fakeNpmBody.Replace("`n", "`r`n"), [Text.Encoding]::ASCII)
+        $env:GPTTOIMAGE_TEST_FAKE_CLI = Join-Path $repoRoot 'tests\fixtures\fake-mcp.mjs'
+        $env:GPTTOIMAGE_FAKE_MCP_MODE = ''
+        $node = Resolve-GptToImageExecutable -Name 'node.exe'
+        $installer = Join-Path $repoRoot 'install.ps1'
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-InstallDir', $installDir, '-CodexHome', $codexHome, '-NodePath', $node, '-NpmPath', $fakeNpm, '-SkipDoctor')
+
+        $firstOutput = & powershell @arguments 2>&1 | Out-String
+        Assert-Equal 0 $LASTEXITCODE 'first isolated install must succeed'
+        $firstConfig = [IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8)
+        Assert-True ($firstConfig.Contains('[features]')) 'unrelated config must remain'
+        Assert-Equal 1 ([regex]::Matches($firstConfig, [regex]::Escape('# >>> gpttoimage managed block >>>')).Count) 'first install must create one block'
+        $runtimeManifest = [IO.File]::ReadAllText((Join-Path $installDir 'package.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json
+        Assert-Equal '0.3.0' $runtimeManifest.dependencies.'chatgpt-bridge' 'installer must pin default bridge version'
+
+        $secondOutput = & powershell @arguments 2>&1 | Out-String
+        Assert-Equal 0 $LASTEXITCODE 'second isolated install must succeed'
+        $secondConfig = [IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8)
+        Assert-Equal 1 ([regex]::Matches($secondConfig, [regex]::Escape('# >>> gpttoimage managed block >>>')).Count) 'repeat install must retain one block'
+        Assert-Equal $firstConfig $secondConfig 'repeat install must be config-idempotent'
+        Assert-True ($secondOutput.Contains('Restart Codex')) 'success output must state restart requirement'
+    }
+    finally {
+        $env:GPTTOIMAGE_TEST_FAKE_CLI = $oldFakeCli
+        $env:GPTTOIMAGE_FAKE_MCP_MODE = $oldMode
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
+Invoke-Test 'Installer refuses unmanaged same-name config without changing bytes' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-install-conflict-' + [guid]::NewGuid())
+    $oldFakeCli = $env:GPTTOIMAGE_TEST_FAKE_CLI
+    try {
+        $installDir = Join-Path $root 'runtime'
+        $codexHome = Join-Path $root 'codex'
+        $configPath = Join-Path $codexHome 'config.toml'
+        $fakeNpm = Join-Path $root 'fake-npm.cmd'
+        [IO.Directory]::CreateDirectory($codexHome) | Out-Null
+        $original = [Text.Encoding]::UTF8.GetBytes("[mcp_servers.chatgpt_bridge] # user-owned`ncommand = 'other'`n")
+        [IO.File]::WriteAllBytes($configPath, $original)
+        [IO.File]::WriteAllText($fakeNpm, "@echo off`r`nmkdir node_modules\chatgpt-bridge\dist 2>nul`r`ncopy /y `"%GPTTOIMAGE_TEST_FAKE_CLI%`" node_modules\chatgpt-bridge\dist\cli.js >nul`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+        $env:GPTTOIMAGE_TEST_FAKE_CLI = Join-Path $repoRoot 'tests\fixtures\fake-mcp.mjs'
+        $node = Resolve-GptToImageExecutable -Name 'node.exe'
+        $installer = Join-Path $repoRoot 'install.ps1'
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $output = & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -InstallDir $installDir -CodexHome $codexHome -NodePath $node -NpmPath $fakeNpm -SkipDoctor 2>&1 | Out-String
+        $exitCode = $LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+
+        Assert-True ($exitCode -ne 0) 'unmanaged same-name section must fail install'
+        Assert-True ($output -match '(?i)unmanaged') 'conflict error must be actionable'
+        Assert-Equal ([Convert]::ToBase64String($original)) ([Convert]::ToBase64String([IO.File]::ReadAllBytes($configPath))) 'conflict must leave config bytes unchanged'
+    }
+    finally {
+        $env:GPTTOIMAGE_TEST_FAKE_CLI = $oldFakeCli
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
+Invoke-Test 'Installer restores original config after MCP verification failure' {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-install-rollback-' + [guid]::NewGuid())
+    $oldFakeCli = $env:GPTTOIMAGE_TEST_FAKE_CLI
+    $oldMode = $env:GPTTOIMAGE_FAKE_MCP_MODE
+    try {
+        $installDir = Join-Path $root 'runtime'
+        $codexHome = Join-Path $root 'codex'
+        $configPath = Join-Path $codexHome 'config.toml'
+        $fakeNpm = Join-Path $root 'fake-npm.cmd'
+        [IO.Directory]::CreateDirectory($codexHome) | Out-Null
+        $original = [Text.Encoding]::UTF8.GetBytes("[features]`nnode_repl = true`n")
+        [IO.File]::WriteAllBytes($configPath, $original)
+        [IO.File]::WriteAllText($fakeNpm, "@echo off`r`nmkdir node_modules\chatgpt-bridge\dist 2>nul`r`ncopy /y `"%GPTTOIMAGE_TEST_FAKE_CLI%`" node_modules\chatgpt-bridge\dist\cli.js >nul`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+        $env:GPTTOIMAGE_TEST_FAKE_CLI = Join-Path $repoRoot 'tests\fixtures\fake-mcp.mjs'
+        $env:GPTTOIMAGE_FAKE_MCP_MODE = 'missing-tool'
+        $node = Resolve-GptToImageExecutable -Name 'node.exe'
+        $installer = Join-Path $repoRoot 'install.ps1'
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $output = & powershell -NoProfile -ExecutionPolicy Bypass -File $installer -InstallDir $installDir -CodexHome $codexHome -NodePath $node -NpmPath $fakeNpm -SkipDoctor 2>&1 | Out-String
+        $exitCode = $LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+
+        Assert-True ($exitCode -ne 0) 'failed MCP verification must fail install'
+        Assert-True ($output.Contains('health')) 'verification failure must identify missing tool'
+        Assert-Equal ([Convert]::ToBase64String($original)) ([Convert]::ToBase64String([IO.File]::ReadAllBytes($configPath))) 'verification failure must restore original bytes'
+    }
+    finally {
+        $env:GPTTOIMAGE_TEST_FAKE_CLI = $oldFakeCli
+        $env:GPTTOIMAGE_FAKE_MCP_MODE = $oldMode
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    }
+}
+
 Write-Host "Summary: $script:Passed passed, $script:Failed failed"
 if ($script:Failed -gt 0) {
     exit 1
