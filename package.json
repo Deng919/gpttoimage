@@ -5,7 +5,8 @@
   "description": "Windows installer that connects chatgpt-bridge to Codex MCP",
   "license": "MIT",
   "scripts": {
-    "test": "powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-tests.ps1",
+    "test": "powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-tests.ps1 && powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-cockpit-tests.ps1",
+    "test:cockpit": "powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-cockpit-tests.ps1",
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File ./verify.ps1"
   },
   "engines": {

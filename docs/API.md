@@ -4,6 +4,53 @@
 
 在 Codex 对话中通常不需要手写 JSON；清楚描述“调用 `chatgpt_bridge` 的哪个工具”和参数即可。下面的 JSON 仅用于准确说明参数结构。
 
+## Cockpit 动态账号包装器
+
+本机安装 `install-cockpit-wrapper.ps1` 后，可通过以下入口让每次生图都重新读取当前 Cockpit 账号：
+
+```text
+D:\CodexTools\gpttoimage-session\generate-current-account.ps1
+```
+
+| 参数 | 类型 | 必填 | 默认值/限制 | 说明 |
+| --- | --- | --- | --- | --- |
+| `-Prompt` | string | 是 | 非空 | 生图提示词，通过 stdin 发送给 Bridge，不包含认证信息。 |
+| `-Out` | string | 是 | 绝对 `.png` 路径 | 输出文件；父目录由 Bridge 创建。 |
+| `-Size` | string | 否 | `1024x1024` | `1024x1024`、`1024x1536`、`1536x1024` 或 `auto`。 |
+| `-Quality` | string | 否 | `high` | `low`、`medium`、`high` 或 `auto`。 |
+| `-Reference` | string[] | 否 | 最多 8 个 | 绝对本地文件路径、HTTP(S) URL 或 data URL。PowerShell 中可重复传值或传数组。 |
+| `-DryRun` | switch | 否 | 关闭 | 只校验 Cockpit 文件和参数，不调用上游，也不创建输出图片。 |
+
+默认依赖路径：
+
+```text
+Cockpit: D:\CodexTools\codexID\codexID.txt
+Node: C:\Users\xun\AppData\Local\Programs\nodejs\node.exe
+Bridge: D:\Desktop\AI相关\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js
+Runtime auth: %LOCALAPPDATA%\gpttoimage\session-runtime
+```
+
+调用示例：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
+  -Prompt "一只橙猫坐在未来感图书馆中，柔和电影光，无文字无水印" `
+  -Out D:\Downloads\gpttoimage-tests\orange-cat.png `
+  -Size 1024x1024 `
+  -Quality low
+```
+
+成功时脚本只向 stdout 写一行紧凑 JSON，例如：
+
+```json
+{"ok":true,"file":"D:\\Downloads\\gpttoimage-tests\\orange-cat.png","bytes":123456,"latency_ms":12345,"revised_prompt":null,"auth_update":"Unchanged"}
+```
+
+`auth_update` 可能为 `Unchanged`、`Updated` 或 `SkippedSourceChanged`。这些状态不含账号、邮箱或 token。失败时脚本向 stderr 写安全错误 JSON，并返回非零退出码。
+
+每次调用在读取 Cockpit 文件前获取按文件路径命名的 Windows mutex，因此同一账号文件的并发生图会串行执行。Bridge 刷新认证后，包装器验证新 token 的账号一致性并原子写回；如果源文件已经被替换，则不写回。
+
 ## `generate_image`
 
 通过 ChatGPT OAuth 生成一张图片，并把 PNG 写入本机磁盘。

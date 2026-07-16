@@ -5,6 +5,9 @@ outputs/
 *.bak
 *.tmp
 auth.json
+codexID.txt
+session-runtime/
+gpttoimage-tests/
 .codex/
 .DS_Store
 Thumbs.db

@@ -64,6 +64,48 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
 
 `-NodePath`、`-NpmPath` 和 `-SkipDoctor` 是诊断或自动化用的高级参数。日常安装不建议跳过 `doctor`。
 
+## 使用指定 Cockpit 账号生图
+
+如果需要每次生图都使用 `D:\CodexTools\codexID\codexID.txt` 中当前选定的 Cockpit 账号，可安装动态账号包装器：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps1 -WhatIf
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps1
+```
+
+默认安装位置：
+
+```text
+D:\CodexTools\gpttoimage-session\generate-current-account.ps1
+```
+
+安装器同时会备份并更新 `%USERPROFILE%\.codex\AGENTS.md` 中自己的标记块，让 Codex 在调用本地 ChatGPT 订阅生图时优先使用该包装器。原有 Agent 内容不会被删除；重复安装不会重复追加标记块。
+
+`codexID.txt` 必须是 Cockpit JSON 数组，并且恰好包含一个账号对象。包装器要求 `id_token`、`access_token`、`refresh_token`、`account_id` 和 `last_refresh` 字段，但不会打印这些字段的值。替换文件后，下一次调用会直接使用新账号，无需重启 Codex。
+
+先做只读校验：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
+  -Prompt "dry-run" `
+  -Out D:\Downloads\gpttoimage-tests\dry-run.png `
+  -DryRun
+```
+
+生成图片：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
+  -Prompt "电影感雨夜重庆街景，湿润路面反射霓虹，无文字无水印" `
+  -Out D:\Downloads\gpttoimage-tests\chongqing-night.png `
+  -Size 1536x1024 `
+  -Quality high
+```
+
+包装器会为每次调用创建仅当前 Windows 用户可访问的临时认证文件，结束后立即删除。如果上游轮换刷新令牌，它只会把认证字段原子写回当前 Cockpit 文件，并保留其他 Cockpit 元数据。如果用户在生图过程中替换了账号文件，包装器会跳过写回，避免覆盖新账号。
+
 ## 验证和使用
 
 ```powershell
@@ -115,6 +157,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveFiles
 ## 安全与限制
 
 - 安装器只检查 `auth.json` 是否存在；token 的读取和刷新由固定版本的上游程序处理。
+- Cockpit 包装器不会回退到 `%USERPROFILE%\.codex\auth.json`；指定账号失效时应替换 `D:\CodexTools\codexID\codexID.txt`。
+- 不要把 Cockpit 导出、运行时认证文件、Agent 备份或真实 token 加入 Git、日志、搜索请求或问题报告。
 - 不要提交、复制或公开 `auth.json`、配置备份和生成图片中的敏感内容。
 - 该方式依赖 ChatGPT OAuth 和上游行为，可能受到订阅范围、速率限制、地区、账户状态或服务变更影响。
 - 本项目不代表 OpenAI，也不保证网页订阅功能可以永久通过第三方桥接方式使用。
