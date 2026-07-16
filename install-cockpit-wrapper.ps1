@@ -1,0 +1,130 @@
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
+param(
+    [string]$InstallDir = 'D:\CodexTools\gpttoimage-session',
+    [string]$AgentsPath = (Join-Path $env:USERPROFILE '.codex\AGENTS.md')
+)
+
+$ErrorActionPreference = 'Stop'
+$beginMarker = '<!-- >>> gpttoimage cockpit wrapper >>> -->'
+$endMarker = '<!-- <<< gpttoimage cockpit wrapper <<< -->'
+
+function Resolve-InstallerPath {
+    param([Parameter(Mandatory)][string]$Path)
+    return [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
+}
+
+function Assert-InstallerSafeDirectory {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $root = [IO.Path]::GetPathRoot($Path)
+    if ($Path.TrimEnd('\') -ieq $root.TrimEnd('\')) {
+        throw 'InstallDir cannot be a drive root.'
+    }
+}
+
+function ConvertTo-InstallerLf {
+    param([AllowEmptyString()][string]$Text)
+    return $Text.Replace("`r`n", "`n").Replace("`r", "`n")
+}
+
+function New-CockpitAgentBlock {
+    param([Parameter(Mandatory)][string]$WrapperPath)
+
+    return @(
+        $beginMarker
+        '## Local Cockpit Account Image Generation'
+        ''
+        'This machine has a per-invocation Cockpit account wrapper for ChatGPT subscription/web-backed image generation.'
+        ('- Wrapper: `{0}`' -f $WrapperPath)
+        '- Account source: `D:\CodexTools\codexID\codexID.txt` (Cockpit JSON array containing exactly one selected account).'
+        '- For image generation through the local ChatGPT subscription, call the wrapper with `powershell -NoProfile -ExecutionPolicy Bypass -File <wrapper> -Prompt <text> -Out <absolute PNG>`, plus optional `-Size`, `-Quality`, and repeated `-Reference` values.'
+        '- The wrapper re-reads the Cockpit file for every call. Replacing that file changes the account used by the next image generation without restarting Codex.'
+        '- Never print, copy, summarize, or log token, email, account ID, session, or temporary auth contents.'
+        '- Do not silently fall back to another account or image service when the wrapper reports an authentication or validation error.'
+        '- Higher-priority instructions and an explicit user choice of another image tool still take precedence.'
+        $endMarker
+    ) -join "`n"
+}
+
+function Set-CockpitAgentBlock {
+    param(
+        [AllowEmptyString()][string]$ExistingText,
+        [Parameter(Mandatory)][string]$Block
+    )
+
+    $text = ConvertTo-InstallerLf -Text $ExistingText
+    $beginPattern = '(?m)^' + [regex]::Escape($beginMarker) + '$'
+    $endPattern = '(?m)^' + [regex]::Escape($endMarker) + '$'
+    $beginCount = [regex]::Matches($text, $beginPattern).Count
+    $endCount = [regex]::Matches($text, $endPattern).Count
+    if ($beginCount -ne $endCount -or $beginCount -gt 1) {
+        throw 'AGENTS.md contains malformed gpttoimage Cockpit wrapper markers.'
+    }
+
+    $normalizedBlock = (ConvertTo-InstallerLf -Text $Block).Trim("`n")
+    if ($beginCount -eq 1) {
+        $managedPattern = '(?ms)^' + [regex]::Escape($beginMarker) + '$\n.*?^' + [regex]::Escape($endMarker) + '$(?:\n|$)'
+        $matches = [regex]::Matches($text, $managedPattern)
+        if ($matches.Count -ne 1) {
+            throw 'AGENTS.md contains malformed gpttoimage Cockpit wrapper markers.'
+        }
+        $text = $text.Remove($matches[0].Index, $matches[0].Length)
+    }
+
+    $base = $text.TrimEnd("`n")
+    if ($base.Length -eq 0) {
+        return "$normalizedBlock`n"
+    }
+    return "$base`n`n$normalizedBlock`n"
+}
+
+$resolvedInstallDir = Resolve-InstallerPath -Path $InstallDir
+$resolvedAgentsPath = Resolve-InstallerPath -Path $AgentsPath
+Assert-InstallerSafeDirectory -Path $resolvedInstallDir
+
+$sourceModule = Join-Path $PSScriptRoot 'scripts\CockpitImage.psm1'
+$sourceEntry = Join-Path $PSScriptRoot 'scripts\Invoke-CockpitImage.ps1'
+if (-not [IO.File]::Exists($sourceModule) -or -not [IO.File]::Exists($sourceEntry)) {
+    throw 'Cockpit wrapper source files are missing from this repository.'
+}
+
+$installedModule = Join-Path $resolvedInstallDir 'CockpitImage.psm1'
+$installedEntry = Join-Path $resolvedInstallDir 'generate-current-account.ps1'
+if ($PSCmdlet.ShouldProcess($resolvedInstallDir, 'Install Cockpit account image wrapper')) {
+    [void][IO.Directory]::CreateDirectory($resolvedInstallDir)
+    Copy-Item -LiteralPath $sourceModule -Destination $installedModule -Force -ErrorAction Stop
+    Copy-Item -LiteralPath $sourceEntry -Destination $installedEntry -Force -ErrorAction Stop
+}
+
+$existingAgentsText = ''
+$agentsExists = [IO.File]::Exists($resolvedAgentsPath)
+if ($agentsExists) {
+    $existingAgentsText = [IO.File]::ReadAllText($resolvedAgentsPath, [Text.Encoding]::UTF8)
+}
+$block = New-CockpitAgentBlock -WrapperPath $installedEntry
+$updatedAgentsText = Set-CockpitAgentBlock -ExistingText $existingAgentsText -Block $block
+$backupPath = $null
+
+if ($updatedAgentsText -cne $existingAgentsText -and $PSCmdlet.ShouldProcess($resolvedAgentsPath, 'Back up and update Cockpit image Agent routing')) {
+    $agentsParent = Split-Path -Parent $resolvedAgentsPath
+    [void][IO.Directory]::CreateDirectory($agentsParent)
+    if ($agentsExists) {
+        $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+        $backupPath = "$resolvedAgentsPath.gpttoimage-$timestamp.bak"
+        [IO.File]::Copy($resolvedAgentsPath, $backupPath, $false)
+    }
+
+    $temporaryPath = Join-Path $agentsParent ("AGENTS.md.gpttoimage-write-{0}.tmp" -f [guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::WriteAllText($temporaryPath, $updatedAgentsText, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $temporaryPath -Destination $resolvedAgentsPath -Force -ErrorAction Stop
+    }
+    finally {
+        if ([IO.File]::Exists($temporaryPath)) { [IO.File]::Delete($temporaryPath) }
+    }
+}
+
+Write-Host "Installed wrapper: $installedEntry"
+Write-Host "Installed module: $installedModule"
+Write-Host "Agent instructions: $resolvedAgentsPath"
+if ($backupPath) { Write-Host "Agent backup: $backupPath" }

@@ -572,6 +572,97 @@ if (Get-Module -Name CockpitImage) {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
     }
+
+    Invoke-Test 'Public wrapper forwards parameters and emits one compact JSON result' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-entry-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'codexID.txt'
+            $out = Join-Path $root 'entry.png'
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount))
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $entry = Join-Path $repoRoot 'scripts\Invoke-CockpitImage.ps1'
+            $env:FAKE_BRIDGE_MODE = 'success'
+
+            $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $entry `
+                -Prompt 'entry prompt' `
+                -Out $out `
+                -Size '1024x1536' `
+                -Quality 'medium' `
+                -CockpitPath $cockpitPath `
+                -RuntimeDirectory (Join-Path $root 'runtime') `
+                -NodePath $node `
+                -BridgeCliPath $bridge
+            $exitCode = $LASTEXITCODE
+            $lines = @($output)
+            $result = ($lines -join "`n") | ConvertFrom-Json
+
+            Assert-Equal 0 $exitCode 'public wrapper must exit zero'
+            Assert-Equal 1 $lines.Count 'public wrapper must emit one JSON line'
+            Assert-True ([bool]$result.ok) 'public wrapper result must report success'
+            Assert-Equal ([IO.Path]::GetFullPath($out)) $result.file 'public wrapper must return the absolute output path'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Cockpit wrapper installer WhatIf performs no writes' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-install-whatif-' + [guid]::NewGuid())
+        try {
+            $installDir = Join-Path $root 'installed'
+            $agentsPath = Join-Path $root 'codex\AGENTS.md'
+            $installer = Join-Path $repoRoot 'install-cockpit-wrapper.ps1'
+
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer `
+                -InstallDir $installDir `
+                -AgentsPath $agentsPath `
+                -WhatIf | Out-Null
+            Assert-Equal 0 $LASTEXITCODE 'installer WhatIf must exit zero'
+            Assert-True (-not (Test-Path -LiteralPath $root)) 'installer WhatIf must create no directories or files'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Cockpit wrapper installer is idempotent and backs up Agent instructions once' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-install-' + [guid]::NewGuid())
+        try {
+            $installDir = Join-Path $root 'installed'
+            $agentsPath = Join-Path $root 'codex\AGENTS.md'
+            $installer = Join-Path $repoRoot 'install-cockpit-wrapper.ps1'
+            [void][IO.Directory]::CreateDirectory((Split-Path -Parent $agentsPath))
+            $original = "# Existing instructions`n`nKeep this section.`n"
+            [IO.File]::WriteAllText($agentsPath, $original, (New-Object Text.UTF8Encoding($false)))
+
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -InstallDir $installDir -AgentsPath $agentsPath | Out-Null
+            Assert-Equal 0 $LASTEXITCODE 'first installer run must exit zero'
+            $firstContent = [IO.File]::ReadAllText($agentsPath, [Text.Encoding]::UTF8)
+            $backups = @(Get-ChildItem -LiteralPath (Split-Path -Parent $agentsPath) -Filter 'AGENTS.md.gpttoimage-*.bak' -File)
+
+            Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'generate-current-account.ps1') -PathType Leaf) 'installed entry script must exist'
+            Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'CockpitImage.psm1') -PathType Leaf) 'installed module must exist'
+            Assert-True $firstContent.Contains($original.TrimEnd()) 'existing Agent instructions must be preserved'
+            Assert-Equal 1 ([regex]::Matches($firstContent, [regex]::Escape('<!-- >>> gpttoimage cockpit wrapper >>> -->')).Count) 'one Agent managed block must exist'
+            Assert-True $firstContent.Contains((Join-Path $installDir 'generate-current-account.ps1')) 'Agent block must name the installed wrapper'
+            Assert-Equal 1 $backups.Count 'first changed install must create one Agent backup'
+            Assert-Equal $original ([IO.File]::ReadAllText($backups[0].FullName, [Text.Encoding]::UTF8)) 'Agent backup bytes must preserve original text'
+
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer -InstallDir $installDir -AgentsPath $agentsPath | Out-Null
+            Assert-Equal 0 $LASTEXITCODE 'second installer run must exit zero'
+            $secondContent = [IO.File]::ReadAllText($agentsPath, [Text.Encoding]::UTF8)
+            $backupsAfter = @(Get-ChildItem -LiteralPath (Split-Path -Parent $agentsPath) -Filter 'AGENTS.md.gpttoimage-*.bak' -File)
+            Assert-Equal $firstContent $secondContent 'repeated install must leave Agent text unchanged'
+            Assert-Equal 1 $backupsAfter.Count 'idempotent install must not create another Agent backup'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
 }
 
 Write-Host "Summary: $($script:Passed) passed, $($script:Failed) failed"
