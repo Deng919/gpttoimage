@@ -40,6 +40,7 @@ function Invoke-Test {
         $script:Failed++
         Write-Host "FAIL: $Name"
         Write-Host "  $($_.Exception.Message)"
+        if ($_.ScriptStackTrace) { Write-Host "  $($_.ScriptStackTrace)" }
     }
 }
 
@@ -379,6 +380,195 @@ if (Get-Module -Name CockpitImage) {
         }
         finally {
             if ($authPath) { Remove-CockpitBridgeAuthFile -Path $authPath }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Image invocation rejects invalid output, size, quality, and references before starting the bridge' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-args-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'codexID.txt'
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount))
+            $common = @{
+                Prompt = 'fake prompt'
+                CockpitPath = $cockpitPath
+                RuntimeDirectory = (Join-Path $root 'runtime')
+                NodePath = 'C:\does-not-run\node.exe'
+                BridgeCliPath = 'C:\does-not-run\bridge.js'
+                DryRun = $true
+            }
+
+            Assert-ThrowsLike { Invoke-CockpitImage @common -Out 'relative.png' } '*absolute*' 'relative output must fail'
+            Assert-ThrowsLike { Invoke-CockpitImage @common -Out (Join-Path $root 'x.png') -Size '800x600' } '*Size*' 'unsupported size must fail'
+            Assert-ThrowsLike { Invoke-CockpitImage @common -Out (Join-Path $root 'x.png') -Quality 'ultra' } '*Quality*' 'unsupported quality must fail'
+            Assert-ThrowsLike { Invoke-CockpitImage @common -Out (Join-Path $root 'x.png') -Reference @(1..9 | ForEach-Object { "https://example.invalid/$_.png" }) } '*eight*' 'more than eight references must fail'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Successful image invocation sends prompt by stdin and cleans runtime auth' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-process-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        $previousCapture = $env:FAKE_BRIDGE_CAPTURE
+        $previousAuth = $env:CHATGPT_BRIDGE_AUTH_FILE
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'codexID.txt'
+            $runtime = Join-Path $root 'runtime'
+            $out = Join-Path $root 'image.png'
+            $capture = Join-Path $root 'capture.json'
+            $reference = Join-Path $root 'reference.png'
+            [IO.File]::WriteAllBytes($reference, [byte[]](137, 80, 78, 71, 13, 10, 26, 10))
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount))
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $env:FAKE_BRIDGE_MODE = 'success'
+            $env:FAKE_BRIDGE_CAPTURE = $capture
+            Remove-Item Env:\CHATGPT_BRIDGE_AUTH_FILE -ErrorAction SilentlyContinue
+
+            $result = Invoke-CockpitImage `
+                -Prompt 'prompt passed only through stdin' `
+                -Out $out `
+                -Size '1536x1024' `
+                -Quality 'low' `
+                -Reference @($reference, 'https://example.invalid/style.png') `
+                -CockpitPath $cockpitPath `
+                -RuntimeDirectory $runtime `
+                -NodePath $node `
+                -BridgeCliPath $bridge
+            $captured = [IO.File]::ReadAllText($capture, [Text.Encoding]::UTF8) | ConvertFrom-Json
+
+            Assert-True ([bool]$result.ok) 'successful bridge result must be returned'
+            Assert-True (Test-Path -LiteralPath $out -PathType Leaf) 'fake bridge must create the image'
+            Assert-Equal 'prompt passed only through stdin' $captured.prompt 'prompt must arrive through stdin'
+            Assert-Equal '1536x1024' $captured.size 'size must be forwarded'
+            Assert-Equal 'low' $captured.quality 'quality must be forwarded'
+            Assert-Equal 2 @($captured.references).Count 'references must be forwarded'
+            Assert-True ([bool]$captured.auth_file_was_present) 'child must receive the runtime auth path'
+            Assert-True ($null -eq $env:CHATGPT_BRIDGE_AUTH_FILE) 'parent process auth environment must remain unset'
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $runtime -Filter 'auth-*.json' -File -ErrorAction SilentlyContinue).Count 'runtime auth must be removed after success'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            $env:FAKE_BRIDGE_CAPTURE = $previousCapture
+            $env:CHATGPT_BRIDGE_AUTH_FILE = $previousAuth
+            if ($null -eq $previousAuth) { Remove-Item Env:\CHATGPT_BRIDGE_AUTH_FILE -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Each image invocation re-reads the current Cockpit account file' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-reread-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        $previousCapture = $env:FAKE_BRIDGE_CAPTURE
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'codexID.txt'
+            $runtime = Join-Path $root 'runtime'
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $env:FAKE_BRIDGE_MODE = 'success'
+
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount -AccountId 'acct_first_test' -AccessAccountId 'acct_first_test'))
+            $env:FAKE_BRIDGE_CAPTURE = Join-Path $root 'first.json'
+            [void](Invoke-CockpitImage -Prompt 'first' -Out (Join-Path $root 'first.png') -Quality low -CockpitPath $cockpitPath -RuntimeDirectory $runtime -NodePath $node -BridgeCliPath $bridge)
+
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount -AccountId 'acct_second_test' -AccessAccountId 'acct_second_test'))
+            $env:FAKE_BRIDGE_CAPTURE = Join-Path $root 'second.json'
+            [void](Invoke-CockpitImage -Prompt 'second' -Out (Join-Path $root 'second.png') -Quality low -CockpitPath $cockpitPath -RuntimeDirectory $runtime -NodePath $node -BridgeCliPath $bridge)
+
+            $first = [IO.File]::ReadAllText((Join-Path $root 'first.json')) | ConvertFrom-Json
+            $second = [IO.File]::ReadAllText((Join-Path $root 'second.json')) | ConvertFrom-Json
+            Assert-Equal 'acct_first_test' $first.test_account_id 'first invocation must use first selected account'
+            Assert-Equal 'acct_second_test' $second.test_account_id 'second invocation must use replacement account'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            $env:FAKE_BRIDGE_CAPTURE = $previousCapture
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Bridge failure is redacted, persists rotation, and cleans runtime auth' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-failure-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'codexID.txt'
+            $runtime = Join-Path $root 'runtime'
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount))
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $env:FAKE_BRIDGE_MODE = 'rotate-fail'
+
+            $message = $null
+            try {
+                [void](Invoke-CockpitImage -Prompt 'failure' -Out (Join-Path $root 'fail.png') -Quality low -CockpitPath $cockpitPath -RuntimeDirectory $runtime -NodePath $node -BridgeCliPath $bridge)
+            }
+            catch {
+                $message = $_.Exception.Message
+            }
+
+            $after = Read-CockpitAccount -Path $cockpitPath
+            Assert-True (-not [string]::IsNullOrWhiteSpace($message)) 'bridge failure must throw'
+            Assert-True (-not $message.Contains('fake-refresh-token')) 'original refresh token must be redacted'
+            Assert-True (-not $message.Contains('fake-process-rotated-refresh')) 'rotated refresh token must be redacted'
+            Assert-Equal 'fake-process-rotated-refresh' $after.Account.refresh_token 'rotated token must persist despite image failure'
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $runtime -Filter 'auth-*.json' -File -ErrorAction SilentlyContinue).Count 'runtime auth must be removed after failure'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Concurrent image calls using one Cockpit file are serialized across processes' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-mutex-' + [guid]::NewGuid())
+        $jobs = @()
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'codexID.txt'
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount))
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $jobScript = {
+                param($ModulePath, $Node, $Bridge, $Cockpit, $Runtime, $Out, $Capture)
+                $env:FAKE_BRIDGE_MODE = 'success'
+                $env:FAKE_BRIDGE_DELAY_MS = '800'
+                $env:FAKE_BRIDGE_CAPTURE = $Capture
+                Import-Module $ModulePath -Force -ErrorAction Stop
+                Invoke-CockpitImage -Prompt 'mutex test' -Out $Out -Quality low -CockpitPath $Cockpit -RuntimeDirectory $Runtime -NodePath $Node -BridgeCliPath $Bridge
+            }
+
+            $jobs += Start-Job -ScriptBlock $jobScript -ArgumentList @(
+                $modulePath, $node, $bridge, $cockpitPath,
+                (Join-Path $root 'runtime-1'), (Join-Path $root 'one.png'), (Join-Path $root 'one.json')
+            )
+            $jobs += Start-Job -ScriptBlock $jobScript -ArgumentList @(
+                $modulePath, $node, $bridge, $cockpitPath,
+                (Join-Path $root 'runtime-2'), (Join-Path $root 'two.png'), (Join-Path $root 'two.json')
+            )
+
+            $completed = Wait-Job -Job $jobs -Timeout 30
+            Assert-Equal 2 @($completed).Count 'both concurrent calls must finish'
+            foreach ($job in $jobs) {
+                [void](Receive-Job -Job $job -ErrorAction Stop)
+                Assert-Equal 'Completed' $job.State 'concurrent job must complete successfully'
+            }
+
+            $one = [IO.File]::ReadAllText((Join-Path $root 'one.json')) | ConvertFrom-Json
+            $two = [IO.File]::ReadAllText((Join-Path $root 'two.json')) | ConvertFrom-Json
+            $nonOverlapping = ([long]$one.ended -le [long]$two.started) -or ([long]$two.ended -le [long]$one.started)
+            Assert-True $nonOverlapping 'fake bridge execution windows must not overlap'
+        }
+        finally {
+            foreach ($job in $jobs) {
+                if ($job.State -eq 'Running') { Stop-Job -Job $job -ErrorAction SilentlyContinue }
+                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            }
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
     }
