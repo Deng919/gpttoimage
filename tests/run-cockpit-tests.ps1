@@ -275,6 +275,113 @@ if (Get-Module -Name CockpitImage) {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
     }
+
+    Invoke-Test 'Unchanged bridge auth does not rewrite the Cockpit file' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-unchanged-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'codexID.txt'
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount))
+            $source = Read-CockpitAccount -Path $cockpitPath
+            $authPath = New-CockpitBridgeAuthFile -Account $source.Account -RuntimeDirectory (Join-Path $root 'runtime')
+
+            $result = Update-CockpitAccountFromBridgeAuth `
+                -CockpitPath $cockpitPath `
+                -OriginalHash $source.RawHash `
+                -OriginalDocument $source.Document `
+                -BridgeAuthPath $authPath
+
+            Assert-Equal 'Unchanged' $result.Status 'unchanged bridge auth must not rewrite Cockpit source'
+            Assert-Equal $source.RawHash (Read-CockpitAccount -Path $cockpitPath).RawHash 'unchanged source bytes must remain exact'
+        }
+        finally {
+            if ($authPath) { Remove-CockpitBridgeAuthFile -Path $authPath }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Rotated bridge auth is written atomically while preserving Cockpit metadata' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-rotate-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'codexID.txt'
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount))
+            $source = Read-CockpitAccount -Path $cockpitPath
+            $authPath = New-CockpitBridgeAuthFile -Account $source.Account -RuntimeDirectory (Join-Path $root 'runtime')
+            $rotated = [ordered]@{
+                auth_mode = 'chatgpt'
+                tokens = [ordered]@{
+                    id_token = New-FakeJwt -Claims @{ exp = [DateTimeOffset]::UtcNow.AddHours(2).ToUnixTimeSeconds() }
+                    access_token = New-FakeJwt -Claims @{
+                        exp = [DateTimeOffset]::UtcNow.AddHours(2).ToUnixTimeSeconds()
+                        'https://api.openai.com/auth' = @{ chatgpt_account_id = 'acct_test_only' }
+                    }
+                    refresh_token = 'fake-rotated-refresh-token'
+                    account_id = 'acct_test_only'
+                }
+                last_refresh = [DateTimeOffset]::UtcNow.AddMinutes(1).ToString('o')
+            }
+            Write-TestJson -Path $authPath -Value $rotated
+
+            $result = Update-CockpitAccountFromBridgeAuth `
+                -CockpitPath $cockpitPath `
+                -OriginalHash $source.RawHash `
+                -OriginalDocument $source.Document `
+                -BridgeAuthPath $authPath
+            $updated = Read-CockpitAccount -Path $cockpitPath
+            $bytes = [IO.File]::ReadAllBytes($cockpitPath)
+
+            Assert-Equal 'Updated' $result.Status 'rotated bridge auth must update Cockpit source'
+            Assert-Equal 'fake-rotated-refresh-token' $updated.Account.refresh_token 'rotated refresh token must be retained'
+            Assert-Equal $rotated.tokens.id_token $updated.Account.id_token 'rotated id token must be retained'
+            Assert-Equal $rotated.tokens.access_token $updated.Account.access_token 'rotated access token must be retained'
+            Assert-Equal $rotated.last_refresh $updated.Account.last_refresh 'rotated refresh timestamp must be retained'
+            Assert-Equal 'fake@example.invalid' $updated.Account.email 'email metadata must be preserved'
+            Assert-Equal 'chatgpt' $updated.Account.type 'type metadata must be preserved'
+            Assert-Equal 'keep-this' $updated.Account.preserved_metadata 'unknown metadata must be preserved'
+            Assert-Equal 1 @($updated.Document).Count 'Cockpit one-element array shape must be preserved'
+            Assert-True (-not ($bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191)) 'updated Cockpit file must be UTF-8 without BOM'
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $root -Filter '*.cockpit-write-*.tmp' -File).Count 'atomic update temp file must not remain'
+        }
+        finally {
+            if ($authPath) { Remove-CockpitBridgeAuthFile -Path $authPath }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Refresh write-back skips a Cockpit file replaced during generation' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-replaced-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'codexID.txt'
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount))
+            $source = Read-CockpitAccount -Path $cockpitPath
+            $authPath = New-CockpitBridgeAuthFile -Account $source.Account -RuntimeDirectory (Join-Path $root 'runtime')
+
+            $auth = [IO.File]::ReadAllText($authPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $auth.tokens.refresh_token = 'fake-rotated-old-account-token'
+            $auth.last_refresh = [DateTimeOffset]::UtcNow.AddMinutes(1).ToString('o')
+            Write-TestJson -Path $authPath -Value $auth
+
+            Write-TestJson -Path $cockpitPath -Value @((New-FakeCockpitAccount -AccountId 'acct_new_selected' -AccessAccountId 'acct_new_selected'))
+            $replacementHash = (Read-CockpitAccount -Path $cockpitPath).RawHash
+
+            $result = Update-CockpitAccountFromBridgeAuth `
+                -CockpitPath $cockpitPath `
+                -OriginalHash $source.RawHash `
+                -OriginalDocument $source.Document `
+                -BridgeAuthPath $authPath
+
+            $after = Read-CockpitAccount -Path $cockpitPath
+            Assert-Equal 'SkippedSourceChanged' $result.Status 'external source replacement must skip token write-back'
+            Assert-Equal $replacementHash $after.RawHash 'replacement source bytes must remain exact'
+            Assert-Equal 'acct_new_selected' $after.Account.account_id 'replacement account must remain selected'
+        }
+        finally {
+            if ($authPath) { Remove-CockpitBridgeAuthFile -Path $authPath }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
 }
 
 Write-Host "Summary: $($script:Passed) passed, $($script:Failed) failed"

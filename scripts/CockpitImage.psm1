@@ -307,6 +307,138 @@ function Remove-CockpitRuntimeAuthFiles {
     }
 }
 
+function Read-CockpitBridgeAuth {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not [IO.File]::Exists($Path)) {
+        throw 'Runtime auth file disappeared before refresh state could be inspected.'
+    }
+
+    try {
+        $text = (New-Object Text.UTF8Encoding($false, $true)).GetString([IO.File]::ReadAllBytes($Path))
+        $auth = $text | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw 'Runtime auth file is not valid JSON after bridge execution.'
+    }
+
+    if ($null -eq $auth -or
+        $auth.PSObject.Properties.Name -notcontains 'tokens' -or
+        $null -eq $auth.tokens -or
+        $auth.PSObject.Properties.Name -notcontains 'last_refresh') {
+        throw 'Runtime auth file does not contain the required bridge token structure.'
+    }
+
+    $candidate = [pscustomobject]@{
+        id_token = $auth.tokens.id_token
+        access_token = $auth.tokens.access_token
+        refresh_token = $auth.tokens.refresh_token
+        account_id = $auth.tokens.account_id
+        last_refresh = $auth.last_refresh
+    }
+    [void](Assert-CockpitAccount -Account $candidate)
+    return $candidate
+}
+
+function Move-CockpitFileAtomically {
+    param(
+        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][string]$Destination
+    )
+
+    if (-not ('GptToImage.CockpitNativeFile' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+namespace GptToImage {
+    public static class CockpitNativeFile {
+        private const int MOVEFILE_REPLACE_EXISTING = 0x1;
+        private const int MOVEFILE_WRITE_THROUGH = 0x8;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool MoveFileEx(string existingPath, string newPath, int flags);
+
+        public static void Replace(string source, string destination) {
+            if (!MoveFileEx(source, destination, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Atomic Cockpit file replacement failed.");
+            }
+        }
+    }
+}
+'@
+    }
+
+    [GptToImage.CockpitNativeFile]::Replace($Source, $Destination)
+}
+
+function Update-CockpitAccountFromBridgeAuth {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$CockpitPath,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$OriginalHash,
+        [Parameter(Mandatory)]$OriginalDocument,
+        [Parameter(Mandatory)][string]$BridgeAuthPath
+    )
+
+    if (-not [IO.Path]::IsPathRooted($CockpitPath)) {
+        throw 'Cockpit account path must be absolute.'
+    }
+    if (-not [IO.File]::Exists($CockpitPath)) {
+        throw 'Cockpit account file disappeared before refresh state could be saved.'
+    }
+
+    $currentHash = Get-CockpitSha256 -Bytes ([IO.File]::ReadAllBytes($CockpitPath))
+    if ($currentHash -cne $OriginalHash.ToUpperInvariant()) {
+        return [pscustomobject]@{ Status = 'SkippedSourceChanged' }
+    }
+
+    $document = @($OriginalDocument)
+    if ($document.Count -ne 1 -or $null -eq $document[0]) {
+        throw 'Original Cockpit document must contain exactly one account.'
+    }
+
+    $refreshed = Read-CockpitBridgeAuth -Path $BridgeAuthPath
+    $account = $document[0]
+    $changed = $false
+    foreach ($field in @('id_token', 'access_token', 'refresh_token', 'account_id', 'last_refresh')) {
+        if ([string]$account.$field -cne [string]$refreshed.$field) {
+            $changed = $true
+            break
+        }
+    }
+
+    if (-not $changed) {
+        return [pscustomobject]@{ Status = 'Unchanged' }
+    }
+
+    foreach ($field in @('id_token', 'access_token', 'refresh_token', 'account_id', 'last_refresh')) {
+        $account.$field = [string]$refreshed.$field
+    }
+
+    $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($CockpitPath))
+    $leaf = [IO.Path]::GetFileName($CockpitPath)
+    $temporaryPath = Join-Path $parent ("{0}.cockpit-write-{1}.tmp" -f $leaf, [guid]::NewGuid().ToString('N'))
+    try {
+        $json = ConvertTo-Json -InputObject $document -Depth 20
+        [IO.File]::WriteAllText($temporaryPath, "$json`n", (New-Object Text.UTF8Encoding($false)))
+
+        $secondHash = Get-CockpitSha256 -Bytes ([IO.File]::ReadAllBytes($CockpitPath))
+        if ($secondHash -cne $OriginalHash.ToUpperInvariant()) {
+            return [pscustomobject]@{ Status = 'SkippedSourceChanged' }
+        }
+
+        Move-CockpitFileAtomically -Source $temporaryPath -Destination $CockpitPath
+        return [pscustomobject]@{ Status = 'Updated' }
+    }
+    finally {
+        if ([IO.File]::Exists($temporaryPath)) {
+            [IO.File]::Delete($temporaryPath)
+        }
+    }
+}
+
 Export-ModuleMember -Function @(
     'Read-CockpitAccount'
     'ConvertFrom-CockpitJwt'
@@ -315,4 +447,5 @@ Export-ModuleMember -Function @(
     'New-CockpitBridgeAuthFile'
     'Remove-CockpitBridgeAuthFile'
     'Remove-CockpitRuntimeAuthFiles'
+    'Update-CockpitAccountFromBridgeAuth'
 )
