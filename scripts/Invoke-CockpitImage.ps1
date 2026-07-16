@@ -9,7 +9,7 @@ param(
     [string]$CockpitPath = 'D:\CodexTools\codexID\codexID.txt',
     [string]$RuntimeDirectory = (Join-Path $env:LOCALAPPDATA 'gpttoimage\session-runtime'),
     [string]$NodePath = 'C:\Users\xun\AppData\Local\Programs\nodejs\node.exe',
-    [string]$BridgeCliPath = 'D:\Desktop\AI相关\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
+    [string]$BridgeCliPath = ('D:\Desktop\AI' + [char]0x76F8 + [char]0x5173 + '\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js')
 )
 
 $ErrorActionPreference = 'Stop'

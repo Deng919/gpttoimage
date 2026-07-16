@@ -610,6 +610,20 @@ if (Get-Module -Name CockpitImage) {
         }
     }
 
+    Invoke-Test 'Public wrapper default Bridge path survives Windows PowerShell 5.1 source decoding' {
+        $entry = Join-Path $repoRoot 'scripts\Invoke-CockpitImage.ps1'
+        $tokens = $null
+        $parseErrors = $null
+        $ast = [Management.Automation.Language.Parser]::ParseFile($entry, [ref]$tokens, [ref]$parseErrors)
+        $parameter = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'BridgeCliPath' }
+        $expression = $parameter.DefaultValue.Extent.Text
+        $evaluated = & ([scriptblock]::Create($expression))
+        $expected = 'D:\Desktop\AI' + [char]0x76F8 + [char]0x5173 + '\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
+
+        Assert-Equal 0 $parseErrors.Count 'entry script must parse without errors'
+        Assert-Equal $expected $evaluated 'Bridge default must retain the intended Unicode path under Windows PowerShell 5.1'
+    }
+
     Invoke-Test 'Cockpit wrapper installer WhatIf performs no writes' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-install-whatif-' + [guid]::NewGuid())
         try {
