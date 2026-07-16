@@ -204,6 +204,77 @@ if (Get-Module -Name CockpitImage) {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
     }
+
+    Invoke-Test 'Temporary bridge auth has the exact shape and a current-user-only ACL' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-auth-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $account = (ConvertTo-Json -InputObject (New-FakeCockpitAccount) -Depth 10) | ConvertFrom-Json
+
+            $authPath = New-CockpitBridgeAuthFile -Account $account -RuntimeDirectory $root
+            $auth = [IO.File]::ReadAllText($authPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $bytes = [IO.File]::ReadAllBytes($authPath)
+            $acl = Get-Acl -LiteralPath $authPath
+            $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $allowRules = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' })
+
+            Assert-Equal 'chatgpt' $auth.auth_mode 'bridge auth mode must be chatgpt'
+            Assert-Equal $account.id_token $auth.tokens.id_token 'id token must be nested under tokens'
+            Assert-Equal $account.access_token $auth.tokens.access_token 'access token must be nested under tokens'
+            Assert-Equal $account.refresh_token $auth.tokens.refresh_token 'refresh token must be nested under tokens'
+            Assert-Equal $account.account_id $auth.tokens.account_id 'account id must be nested under tokens'
+            Assert-Equal $account.last_refresh $auth.last_refresh 'last refresh must be preserved'
+            Assert-True ($bytes.Length -gt 3) 'temporary auth must contain data'
+            Assert-True (-not ($bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191)) 'temporary auth must be UTF-8 without BOM'
+            Assert-True $acl.AreAccessRulesProtected 'temporary auth must disable inherited access rules'
+            Assert-Equal 1 $allowRules.Count 'temporary auth must have one allow rule'
+            Assert-Equal $currentIdentity $allowRules[0].IdentityReference.Value 'temporary auth must grant only the current identity'
+            Assert-True (($allowRules[0].FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -eq [Security.AccessControl.FileSystemRights]::FullControl) 'current identity must have full control'
+        }
+        finally {
+            if ($authPath) { Remove-CockpitBridgeAuthFile -Path $authPath }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Runtime auth filenames are unique and cleanup removes only managed auth files' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-clean-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $account = (ConvertTo-Json -InputObject (New-FakeCockpitAccount) -Depth 10) | ConvertFrom-Json
+            $unrelated = Join-Path $root 'keep.txt'
+            [IO.File]::WriteAllText($unrelated, 'keep')
+
+            $first = New-CockpitBridgeAuthFile -Account $account -RuntimeDirectory $root
+            $second = New-CockpitBridgeAuthFile -Account $account -RuntimeDirectory $root
+            Assert-True ($first -cne $second) 'runtime auth filenames must be unique'
+            Assert-True (Test-Path -LiteralPath $first -PathType Leaf) 'first auth must exist'
+            Assert-True (Test-Path -LiteralPath $second -PathType Leaf) 'second auth must exist'
+
+            Remove-CockpitRuntimeAuthFiles -RuntimeDirectory $root
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $root -Filter 'auth-*.json' -File).Count 'managed auth files must be removed'
+            Assert-True (Test-Path -LiteralPath $unrelated -PathType Leaf) 'unrelated runtime files must remain'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Single runtime auth cleanup is idempotent' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-remove-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $account = (ConvertTo-Json -InputObject (New-FakeCockpitAccount) -Depth 10) | ConvertFrom-Json
+            $authPath = New-CockpitBridgeAuthFile -Account $account -RuntimeDirectory $root
+
+            Remove-CockpitBridgeAuthFile -Path $authPath
+            Remove-CockpitBridgeAuthFile -Path $authPath
+            Assert-True (-not (Test-Path -LiteralPath $authPath)) 'auth file must remain absent after repeated cleanup'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
 }
 
 Write-Host "Summary: $($script:Passed) passed, $($script:Failed) failed"

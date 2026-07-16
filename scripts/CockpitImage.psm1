@@ -178,9 +178,141 @@ function Read-CockpitAccount {
     }
 }
 
+function New-CockpitPrivateFileSystemRule {
+    param(
+        [Parameter(Mandatory)][Security.Principal.SecurityIdentifier]$Identity,
+        [switch]$Directory
+    )
+
+    if ($Directory) {
+        return New-Object Security.AccessControl.FileSystemAccessRule(
+            $Identity,
+            [Security.AccessControl.FileSystemRights]::FullControl,
+            [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow
+        )
+    }
+
+    return New-Object Security.AccessControl.FileSystemAccessRule(
+        $Identity,
+        [Security.AccessControl.FileSystemRights]::FullControl,
+        [Security.AccessControl.AccessControlType]::Allow
+    )
+}
+
+function Set-CockpitPrivateDirectoryAcl {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule((New-CockpitPrivateFileSystemRule -Identity $identity -Directory))
+    (Get-Item -LiteralPath $Path -ErrorAction Stop).SetAccessControl($acl)
+}
+
+function Set-CockpitPrivateFileAcl {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl = New-Object Security.AccessControl.FileSecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule((New-CockpitPrivateFileSystemRule -Identity $identity))
+    (Get-Item -LiteralPath $Path -ErrorAction Stop).SetAccessControl($acl)
+}
+
+function New-CockpitBridgeAuthFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Account,
+        [Parameter(Mandatory)][string]$RuntimeDirectory
+    )
+
+    if (-not [IO.Path]::IsPathRooted($RuntimeDirectory)) {
+        throw 'Runtime auth directory must be absolute.'
+    }
+    [void](Assert-CockpitAccount -Account $Account)
+
+    [void][IO.Directory]::CreateDirectory($RuntimeDirectory)
+    Set-CockpitPrivateDirectoryAcl -Path $RuntimeDirectory
+
+    $authPath = Join-Path $RuntimeDirectory ("auth-{0}.json" -f [guid]::NewGuid().ToString('N'))
+    $auth = [ordered]@{
+        auth_mode = 'chatgpt'
+        tokens = [ordered]@{
+            id_token = [string]$Account.id_token
+            access_token = [string]$Account.access_token
+            refresh_token = [string]$Account.refresh_token
+            account_id = [string]$Account.account_id
+        }
+        last_refresh = [string]$Account.last_refresh
+    }
+
+    try {
+        $json = ConvertTo-Json -InputObject $auth -Depth 6
+        [IO.File]::WriteAllText($authPath, "$json`n", (New-Object Text.UTF8Encoding($false)))
+        Set-CockpitPrivateFileAcl -Path $authPath
+        return [IO.Path]::GetFullPath($authPath)
+    }
+    catch {
+        if ([IO.File]::Exists($authPath)) {
+            [IO.File]::Delete($authPath)
+        }
+        throw 'Could not create the restricted runtime auth file.'
+    }
+}
+
+function Test-CockpitManagedAuthFileName {
+    param([Parameter(Mandatory)][string]$Path)
+
+    return [IO.Path]::GetFileName($Path) -match '^auth-[0-9a-fA-F]{32}\.json$'
+}
+
+function Remove-CockpitBridgeAuthFile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    if (-not (Test-CockpitManagedAuthFileName -Path $Path)) {
+        throw 'Refusing to remove a file that is not a managed runtime auth file.'
+    }
+    if ([IO.File]::Exists($Path)) {
+        [IO.File]::Delete($Path)
+    }
+}
+
+function Remove-CockpitRuntimeAuthFiles {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RuntimeDirectory,
+        [string]$Except
+    )
+
+    if (-not [IO.Directory]::Exists($RuntimeDirectory)) {
+        return
+    }
+
+    $exceptFullPath = $null
+    if (-not [string]::IsNullOrWhiteSpace($Except)) {
+        $exceptFullPath = [IO.Path]::GetFullPath($Except)
+    }
+
+    foreach ($file in [IO.Directory]::EnumerateFiles($RuntimeDirectory, 'auth-*.json', [IO.SearchOption]::TopDirectoryOnly)) {
+        if (-not (Test-CockpitManagedAuthFileName -Path $file)) {
+            continue
+        }
+        if ($null -ne $exceptFullPath -and [IO.Path]::GetFullPath($file) -ceq $exceptFullPath) {
+            continue
+        }
+        [IO.File]::Delete($file)
+    }
+}
+
 Export-ModuleMember -Function @(
     'Read-CockpitAccount'
     'ConvertFrom-CockpitJwt'
     'Get-CockpitJwtAccountId'
     'Assert-CockpitAccount'
+    'New-CockpitBridgeAuthFile'
+    'Remove-CockpitBridgeAuthFile'
+    'Remove-CockpitRuntimeAuthFiles'
 )
