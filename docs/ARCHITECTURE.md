@@ -1,0 +1,134 @@
+# gpttoimage 架构与路线选择
+
+本文档是 `gpttoimage` 两条调用路线的权威说明。README、接口、排障、安全和示例文档如有路线定义冲突，以本文为准。
+
+## 架构结论
+
+`gpttoimage` 不是单一入口，而是两个独立适配层：
+
+- **Codex MCP**：把 Bridge 作为 Codex MCP 服务运行，认证来自 Codex `auth.json`。
+- **Cockpit 当前账号包装器**：每次调用前读取 Cockpit 当前账号，创建临时 Bridge 认证文件，然后直接执行 Bridge 的 `image` CLI。
+
+两条路线可以使用同一个 `node.exe` 和同一个 `dist\cli.js`，但这不表示它们共享认证源、调用入口、验证命令或重载行为。
+
+```mermaid
+flowchart LR
+    U["用户 / Codex"]
+
+    subgraph A["路线 A：Codex MCP"]
+        MT["chatgpt_bridge 工具"] --> MC["Bridge CLI: mcp"]
+        MA[".codex/auth.json"] --> MC
+        MC --> UP1["ChatGPT 上游"]
+    end
+
+    subgraph B["路线 B：Cockpit 当前账号"]
+        PW["generate-current-account.ps1"] --> CJ["codexID.txt"]
+        PW --> TA["受限临时 auth"]
+        TA --> IC["Bridge CLI: image"]
+        IC --> UP2["ChatGPT 上游"]
+        IC -. "认证刷新后安全写回" .-> CJ
+    end
+
+    U --> MT
+    U --> PW
+```
+
+## 路由优先级
+
+按以下顺序选择，命中后停止：
+
+1. 用户明确指定工具或路线：使用用户指定项。
+2. 用户要求使用“当前指定账号”“Cockpit 当前账号”或本地订阅账号生图：使用 Cockpit 包装器。
+3. 用户要求 `chat`、`health` 或明确要求 MCP：使用 `chatgpt_bridge` MCP。
+4. 普通生图请求：遵守当前 Agent 指令；安装 Cockpit Agent 管理块后，本地订阅生图使用 Cockpit 包装器。
+
+无论哪条路线失败，都必须原样报告该路线的安全错误，不能静默切换账号、认证源、MCP 或其他生图服务。
+
+## 路线 A：Codex MCP
+
+### 组件与职责
+
+| 组件 | 默认位置或名称 | 职责 |
+| --- | --- | --- |
+| 安装器 | 仓库根目录 `install.ps1` | 安装固定 Bridge、管理 Codex MCP 配置并做首次握手 |
+| Bridge 运行目录 | `%LOCALAPPDATA%\gpttoimage\chatgpt-bridge` | `install.ps1` 的默认安装目标 |
+| MCP 配置 | `%USERPROFILE%\.codex\config.toml` | 定义 `chatgpt_bridge` 的 Node、CLI 和超时 |
+| MCP 认证 | `%USERPROFILE%\.codex\auth.json` | 由 Bridge 读取和刷新；本项目不复制其内容 |
+| 验证器 | 仓库根目录 `verify.ps1` | 只读核对指定安装目录、管理块、doctor 和 MCP 工具握手 |
+| 卸载器 | 仓库根目录 `uninstall.ps1` | 只处理 MCP 管理块和所指定的 MCP 安装目录 |
+
+MCP 提供：
+
+- `chatgpt_bridge.generate_image`
+- `chatgpt_bridge.chat`
+- `chatgpt_bridge.health`
+
+### 生命周期
+
+`install.ps1` 写入或更新 MCP 配置后，Codex 需要完全重启才能重新加载服务。仅新建对话不保证重载 MCP。
+
+`verify.ps1` 没有修复逻辑。它默认验证 `%LOCALAPPDATA%\gpttoimage\chatgpt-bridge`；如果 MCP 指向其他 Bridge 目录，必须显式传入同一个 `-InstallDir` 和必要的 `-NodePath`。
+
+## 路线 B：Cockpit 当前账号包装器
+
+### 组件与职责
+
+| 组件 | 当前仓库默认值 | 职责 |
+| --- | --- | --- |
+| 安装器 | `install-cockpit-wrapper.ps1` | 安装包装器并管理全局 Agent 路由块 |
+| 包装器入口 | `D:\CodexTools\gpttoimage-session\generate-current-account.ps1` | 校验参数、读取账号、调用模块并输出安全 JSON |
+| 账号源 | `D:\CodexTools\codexID\codexID.txt` | Cockpit JSON 数组，恰好一个选定账号 |
+| Bridge CLI | `D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js` | 由当前入口脚本的默认参数指定，直接执行 `image` 命令 |
+| Node | `C:\Users\xun\AppData\Local\Programs\nodejs\node.exe` | 由当前入口脚本的默认参数指定 |
+| 临时认证目录 | `%LOCALAPPDATA%\gpttoimage\session-runtime` | 保存单次调用的受限临时认证文件 |
+
+这些是**当前仓库随附入口脚本的默认值**，不是 `install.ps1` 的 MCP 默认安装值。修改源入口脚本的默认参数或使用模块级参数可以部署到其他路径。
+
+### 单次调用流程
+
+1. 校验提示词、绝对 PNG 输出路径、尺寸、质量和参考输入。
+2. 按 Cockpit 文件绝对路径获取 Windows mutex；同一账号文件的并发调用串行执行。
+3. 重新读取并校验恰好一个 Cockpit 账号。
+4. 在受限运行时目录创建单次临时认证文件。
+5. 设置 `CHATGPT_BRIDGE_AUTH_FILE`，直接执行 Bridge `image` 命令。
+6. 若 Bridge 刷新认证，验证账号一致性后，仅更新五个认证字段并原子写回。
+7. 若调用期间用户替换了 Cockpit 文件，跳过写回，避免覆盖新账号。
+8. 无论成功或失败，删除本次临时认证文件并释放 mutex。
+
+包装器不会读取或回退到 `%USERPROFILE%\.codex\auth.json`。替换 Cockpit 文件后，下一次调用立即生效，不需要重启 Codex。
+
+### `-DryRun` 的边界
+
+`-DryRun` 会校验普通参数、Cockpit JSON 结构、必需字段和 JWT 元数据。它不会检查 Node 或 Bridge CLI 是否存在，不会调用上游，也不会创建输出图片。因此它不是端到端连接检查；要验证真实连通性，需要执行一次明确的低质量实际生图。
+
+## 参考图限制
+
+两条路线都最多接受 8 个参考输入。
+
+Cockpit 包装器还具有以下本地路径约束：
+
+- 本地参考图必须使用绝对路径。
+- 同一次调用中的本地参考图必须位于同一文件系统根目录，例如全部在 `D:\`。
+- 多个参考输入要通过 PowerShell 数组传给 `-Reference`。
+- HTTP(S) URL 与 data URL 不受本地磁盘根目录约束。
+
+包装器把 Bridge 子进程工作目录设为本地参考图的最小公共目录，以满足上游附件根目录限制。
+
+## 安装位置与本机部署不是同一个概念
+
+必须区分三类路径：
+
+- **MCP 安装器默认值**：`install.ps1` 默认使用 `%LOCALAPPDATA%\gpttoimage\chatgpt-bridge`。
+- **Cockpit 入口脚本默认值**：当前脚本默认使用 `D:\Desktop\AI\chatgpt-bridge\...\cli.js`。
+- **本机实际 MCP 配置值**：由 `%USERPROFILE%\.codex\config.toml` 决定，可能等于上述任一位置，也可能是自定义位置。
+
+共享同一个 Bridge CLI 是允许的，但验证时仍要按入口选择正确命令：MCP 用 `verify.ps1` 并传入实际 `-InstallDir`；Cockpit 格式检查用包装器 `-DryRun`。
+
+## 安全边界
+
+- 文档、AI 回复、日志和 Issue 中不得包含 token、邮箱、账号 ID、session、Cockpit 内容或临时认证内容。
+- MCP `auth.json` 的读取与刷新由固定版本 Bridge 负责。
+- Cockpit 包装器只在受限临时文件中提供单次认证，并对 Bridge 错误做脱敏。
+- 认证失败时不允许静默切换路线，因为那可能在错误账号下产生付费或隐私相关操作。
+
+详细要求见 [安全策略](../SECURITY.md)，操作故障见 [Windows 故障排查](TROUBLESHOOTING.md)。

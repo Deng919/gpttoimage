@@ -1,48 +1,60 @@
 # Windows 故障排查
 
-所有命令默认在 `gpttoimage` 仓库根目录运行。
+先确认故障属于哪条路线。两条路线的认证、检查命令和重载行为不同，不能交叉诊断。
 
-## 先运行自动验证
+| 现象或调用方式 | 路线 | 首个检查命令 |
+| --- | --- | --- |
+| Codex 中找不到 `chatgpt_bridge`，或 `chat` / `health` 失败 | MCP | 仓库根目录 `verify.ps1` |
+| 执行 `generate-current-account.ps1` 失败 | Cockpit | 同一包装器加 `-DryRun` |
+| 不确定正在用哪个账号 | 先看调用入口 | MCP 用 `auth.json`；包装器用 `codexID.txt` |
+
+完整边界见 [架构说明](ARCHITECTURE.md)。任何认证错误都不应通过静默切换路线来规避。
+
+## MCP 路线
+
+### 运行只读验证
+
+所有命令默认在仓库根目录执行：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
 ```
 
-它只读检查 Node.js、固定版本清单、Bridge CLI、Codex 管理块、上游 `doctor` 和 MCP 工具列表，不会修改配置。
+`verify.ps1` 只读检查 Node.js、指定安装目录的固定版本清单、Bridge CLI、Codex MCP 管理块、上游 `doctor` 和 MCP 工具列表。它**不会修改或修复配置**，也**不会检查 Cockpit 包装器**。
 
-## Node.js 或 npm 找不到
+它默认检查：
 
-`chatgpt-bridge@0.3.0` 要求 Node.js 22 或更高版本：
-
-```powershell
-node --version
-Get-Command node.exe
-Get-Command npm.cmd
+```text
+%LOCALAPPDATA%\gpttoimage\chatgpt-bridge
 ```
 
-如果 `npm` 报“禁止运行 npm.ps1”，不要全局放宽执行策略。安装器本身使用 `npm.cmd`；手工检查时也使用：
+如果 `%USERPROFILE%\.codex\config.toml` 指向其他 Bridge 目录，传入相同位置：
 
 ```powershell
-npm.cmd --version
+powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1 `
+  -InstallDir "D:\Desktop\AI\chatgpt-bridge"
 ```
 
-## PowerShell 执行策略阻止脚本
+若 Node 路径也是自定义值，再传 `-NodePath`。路径不一致时的失败表示“验证参数与 MCP 配置不一致”，不等同于 Bridge 一定损坏。
 
-本项目不修改系统或用户执行策略。仅为当前进程绕过：
+### Codex 中没有 MCP 工具
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-```
+1. 用实际 MCP 安装目录运行 `verify.ps1`，确认列出 `chat`、`generate_image` 和 `health`。
+2. 完全退出所有 Codex 窗口后重新启动。只新建对话不保证重载 MCP。
+3. 检查 `%USERPROFILE%\.codex\config.toml` 中是否只有一个 gpttoimage MCP 管理块。
+4. 确认块内 `command` 指向存在的 `node.exe`，`args` 第一个值指向存在的 `dist\cli.js`。
 
-## OAuth 文件不存在或过期
+安装器遇到无管理标记的 `[mcp_servers.chatgpt_bridge]` 会停止，避免覆盖用户自建服务。确认归属后再重命名或手工处理旧节。
 
-检查默认位置：
+### OAuth 文件不存在或过期
+
+只检查文件是否存在，不要读取或打印内容：
 
 ```powershell
 Test-Path "$env:USERPROFILE\.codex\auth.json"
 ```
 
-若不存在或 `health` 返回认证错误，重新进行 Codex 登录。上游建议的交互式命令是：
+若不存在或 `chatgpt_bridge.health` 返回认证错误，重新登录 Codex。上游建议的交互式命令是：
 
 ```powershell
 npx.cmd '@openai/codex' login
@@ -50,7 +62,7 @@ npx.cmd '@openai/codex' login
 
 登录会打开浏览器。不要把 `auth.json` 内容粘贴到 Issue、日志或聊天中。
 
-## 手工运行 doctor
+### 手工运行 MCP Bridge doctor
 
 默认安装位置：
 
@@ -60,41 +72,13 @@ $node = (Get-Command node.exe).Source
 & $node "$install\node_modules\chatgpt-bridge\dist\cli.js" doctor
 ```
 
-自定义 `CodexHome` 时，先为当前进程设置：
+若 Bridge 在自定义目录，修改 `$install`。自定义 `CodexHome` 时，只为当前进程设置：
 
 ```powershell
 $env:CODEX_HOME = "D:\Path\To\codex-home"
 ```
 
-## Codex 中没有出现工具
-
-1. 运行 `verify.ps1`，确认输出包含 `chat`、`generate_image` 和 `health`。
-2. 完全退出所有 Codex 窗口后重新打开；只新建对话通常不等于重载 MCP 配置。
-3. 检查 `%USERPROFILE%\.codex\config.toml` 中是否只有一个管理块。
-4. 确认块里的 `command` 指向 `node.exe`，`args` 第一个值指向存在的 `dist\cli.js`。
-
-安装器遇到没有标记的 `[mcp_servers.chatgpt_bridge]` 会主动停止，避免覆盖用户自己的同名服务。请先重命名或手工移除旧节，再重新安装。
-
-## 生成超时、限流或上游错误
-
-- 先调用 `health`，区分 OAuth 问题和上游问题。
-- 等待一段时间后降低调用频率；ChatGPT 订阅仍受账户额度和速率限制。
-- 高质量图片耗时更长；Codex 配置的工具超时为 300 秒。
-- 确认输出目录存在写权限，并尽量使用绝对路径。
-- 参考图最多 8 个；单个聊天附件最大 25 MiB、合计最大 100 MiB。
-
-## 中文、空格和反斜杠路径
-
-安装器会对 TOML 路径进行转义，中文和空格路径已纳入自动测试。PowerShell 参数仍应使用引号：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
-  -InstallDir "D:\Apps\AI 相关\chatgpt-bridge"
-```
-
-在 JSON 示例中反斜杠需要写成 `\\`；在 Codex 自然语言提示里直接写 `D:\Images\result.png` 即可。
-
-## 恢复配置备份
+### MCP 配置恢复
 
 安装和卸载会在 `config.toml` 同目录生成：
 
@@ -102,7 +86,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
 config.toml.gpttoimage-YYYYMMDD-HHMMSS-mmm.bak
 ```
 
-列出最新备份：
+列出备份：
 
 ```powershell
 $codexHome = "$env:USERPROFILE\.codex"
@@ -111,27 +95,122 @@ Get-ChildItem -LiteralPath $codexHome -Filter 'config.toml.gpttoimage-*.bak' |
   Select-Object -First 5 FullName, LastWriteTime
 ```
 
-确认路径后恢复：
+确认路径后恢复，并重启 Codex：
 
 ```powershell
 Copy-Item -LiteralPath "<完整备份路径>" `
   -Destination "$env:USERPROFILE\.codex\config.toml" -Force
 ```
 
-恢复后重启 Codex。
+## Cockpit 当前账号路线
 
-## 清理或重装
+### 运行只读格式校验
 
-只移除管理块：
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
+  -Prompt "dry-run" `
+  -Out D:\Downloads\gpttoimage-tests\dry-run.png `
+  -DryRun
+```
+
+`-DryRun` 只检查普通参数和 Cockpit 文件，不检查 Node、Bridge CLI 或上游连通性，也不会创建 PNG。不要使用 `verify.ps1` 检查这条路线。
+
+### Cockpit 文件格式错误
+
+默认账号文件：
+
+```text
+D:\CodexTools\codexID\codexID.txt
+```
+
+要求：
+
+- UTF-8 有效 JSON；
+- 顶层是数组；
+- 数组恰好包含一个账号对象；
+- 必需认证字段存在且非空；
+- JWT 账号声明与 `account_id` 一致；
+- `last_refresh` 是有效 ISO-8601 时间。
+
+不要让 AI、日志或诊断命令显示该文件内容。若格式错误，从 Cockpit 重新导出目标账号，并把导出文件整体替换到上述路径。
+
+### 换账号后仍像旧账号
+
+包装器每次调用都会重新读取账号文件，不使用进程缓存，因此不需要重启 Codex。检查：
+
+1. 调用入口确实是 `generate-current-account.ps1`，而不是 `chatgpt_bridge.generate_image`。
+2. 新文件已完整替换到默认 `codexID.txt` 路径。
+3. `-DryRun` 成功，但不要要求它输出账号、邮箱或 ID 来“确认身份”。
+4. 等待同一账号文件的上一个生图调用完成；同一路径的调用会串行执行。
+
+包装器不会回退到 `auth.json`。如果报认证错误，应重新导出或更新 Cockpit 文件，不要改用另一个账号掩盖错误。
+
+### 刷新写回状态
+
+成功结果中的 `auth_update`：
+
+- `Unchanged`：没有需要写回的认证变化。
+- `Updated`：刷新后的五个认证字段已安全写回。
+- `SkippedSourceChanged`：调用期间账号源被替换，包装器为保护新账号而跳过写回。
+
+若持续出现 `SkippedSourceChanged`，避免在生图执行期间更换账号文件。不要手工编辑刷新字段。
+
+### 包装器、Node 或 Bridge 路径不存在
+
+先检查路径是否存在，不读取任何认证文件：
+
+```powershell
+Test-Path 'D:\CodexTools\gpttoimage-session\generate-current-account.ps1'
+Test-Path 'C:\Users\xun\AppData\Local\Programs\nodejs\node.exe'
+Test-Path 'D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
+```
+
+`-DryRun` 不检查后两个依赖，所以格式校验成功但实际生图仍可能因路径不存在而失败。重新运行 `install-cockpit-wrapper.ps1` 只会重新部署包装器和 Agent 管理块，不会安装 Bridge 依赖。
+
+### 本地参考图错误
+
+- 最多 8 个参考输入。
+- 本地文件必须存在并使用绝对路径。
+- 同一次调用中的本地文件必须位于同一文件系统根目录；不能同时传 `C:\...` 和 `D:\...`。
+- 多图要用 `-Command` 和 `-Reference @('a','b')`。
+- HTTP(S) URL 和 data URL 不受磁盘根目录限制。
+
+## 两条路线都适用
+
+### Node.js、npm 或执行策略
+
+Bridge 要求 Node.js 22 或更高版本：
+
+```powershell
+node --version
+Get-Command node.exe
+Get-Command npm.cmd
+```
+
+若 `npm` 报“禁止运行 npm.ps1”，不要全局放宽执行策略；使用 `npm.cmd`。运行仓库脚本时只为当前进程绕过：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+### 超时、限流或上游错误
+
+- MCP 先调用 `chatgpt_bridge.health`；该结果只代表 MCP 认证。
+- Cockpit 没有 `health`，端到端确认需要执行一次低质量实际生图。
+- 降低调用频率；ChatGPT 订阅仍受账号额度和速率限制。
+- 高质量图片通常耗时更长；MCP 工具超时默认 300 秒。
+- 输出使用绝对 PNG 路径，并确保父目录可写。
+
+### 中文、空格和反斜杠路径
+
+PowerShell 路径使用引号。JSON 示例中的反斜杠写成 `\\`；PowerShell 或 Codex 自然语言指令中直接写 `D:\Images\result.png`。
+
+### 清理边界
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
-```
-
-移除管理块和安装文件：
-
-```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveFiles
 ```
 
-随后重新运行 `install.ps1`。不要手工删除整个 `.codex` 目录。
+这两个命令只处理 MCP 管理块及所指定的 MCP 安装目录，不会删除 Cockpit 包装器、账号文件或 Cockpit Agent 管理块。不要手工删除整个 `.codex` 目录。

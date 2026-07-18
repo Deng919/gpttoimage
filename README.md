@@ -1,32 +1,48 @@
 # gpttoimage
 
-在 Windows 上把 [`chatgpt-bridge`](https://github.com/l0z4n0-a1/chatgpt-bridge) 安装为 Codex MCP 服务。安装完成并重启 Codex 后，可以在对话中调用：
+`gpttoimage` 是非官方 Windows 封装，用 [`chatgpt-bridge`](https://github.com/l0z4n0-a1/chatgpt-bridge) 把 ChatGPT 订阅能力接入 Codex。本项目提供两条**独立调用路线**：
 
-- `generate_image`：使用 ChatGPT 订阅生成图片并保存为 PNG。
-- `chat`：通过 ChatGPT 订阅发送文字、图片或文本附件。
-- `health`：检查 OAuth 和上游连接状态。
+1. **Codex MCP 路线**：在对话中调用 `chatgpt_bridge.generate_image`、`chat` 和 `health`。
+2. **Cockpit 当前账号路线**：执行 PowerShell 包装器，每次生图都重新读取当前选定的 Cockpit 账号。
 
-本仓库是非官方的 Windows 安装封装，不包含上游源码，不会复制或输出 OAuth token，也不会启动端口、Windows 服务或计划任务。
+两条路线可以指向同一个 Bridge CLI，但不会共享入口或认证选择逻辑。完整边界见 [架构说明](docs/ARCHITECTURE.md)。
+
+## 先选择路线
+
+| 你的需求 | 应使用的路线 | 调用入口 | 账号来源 | 检查命令 | 是否需要重启 Codex |
+| --- | --- | --- | --- | --- | --- |
+| 使用当前指定的 Cockpit 账号生图 | Cockpit 当前账号 | `generate-current-account.ps1` | `D:\CodexTools\codexID\codexID.txt` | 包装器 `-DryRun` | 换账号后不需要 |
+| 调用 `chat` 或 `health` | Codex MCP | `chatgpt_bridge.chat` / `health` | `%USERPROFILE%\.codex\auth.json` | `verify.ps1` | MCP 配置变化后需要 |
+| 用户明确要求 `chatgpt_bridge.generate_image` | Codex MCP | `chatgpt_bridge.generate_image` | `%USERPROFILE%\.codex\auth.json` | `verify.ps1` | MCP 配置变化后需要 |
+| 只说“用本地 ChatGPT 订阅生图”，且已安装 Cockpit Agent 规则 | Cockpit 当前账号 | `generate-current-account.ps1` | 当前 Cockpit 文件 | 包装器 `-DryRun` | 不需要 |
+
+关键规则：
+
+- 用户明确指定路线时，以用户选择为准。
+- Cockpit 路线失败时，不得静默改用 MCP、另一个账号或其他生图服务。
+- MCP 路线失败时，也不得静默改用 Cockpit。
+- `verify.ps1` **只读验证 MCP**；它不修复配置，也不检查 Cockpit 包装器。
+- Cockpit 的 `-DryRun` **只校验参数与账号文件**；它不调用上游，不是端到端连通性测试。
 
 ## 前置条件
 
+两条路线都需要：
+
 - Windows PowerShell 5.1 或更高版本。
-- Node.js 22 或更高版本，并带有 `npm.cmd`。
-- 已安装并登录 Codex；默认认证文件为 `%USERPROFILE%\.codex\auth.json`。
+- Node.js 22 或更高版本。
 - ChatGPT 账户具备相应功能和可用额度。
 
-检查环境：
+MCP 安装还需要 `npm.cmd` 和已登录 Codex 的 `%USERPROFILE%\.codex\auth.json`。Cockpit 路线还需要符合要求的单账号 Cockpit JSON 文件。
 
 ```powershell
 node --version
 Get-Command node.exe
 Get-Command npm.cmd
-Test-Path "$env:USERPROFILE\.codex\auth.json"
 ```
 
-> 在某些 Windows 环境中直接运行 `npm` 会命中被执行策略阻止的 `npm.ps1`。本项目会显式使用 `npm.cmd`，不需要修改系统执行策略。
+> 某些 Windows 环境会阻止 `npm.ps1`。本项目显式使用 `npm.cmd`，不需要放宽全局执行策略。
 
-## 安装
+## 路线 A：安装 Codex MCP
 
 ```powershell
 git clone https://github.com/Deng919/gpttoimage.git
@@ -34,27 +50,21 @@ Set-Location .\gpttoimage
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-默认安装固定版本 `chatgpt-bridge@0.3.0` 到：
+`install.ps1` 默认把固定版本 `chatgpt-bridge@0.3.0` 安装到：
 
 ```text
 %LOCALAPPDATA%\gpttoimage\chatgpt-bridge
 ```
 
-安装器会：
+它会检查环境、安装固定版本、备份 `%USERPROFILE%\.codex\config.toml`、写入 `chatgpt_bridge` MCP 管理块，并执行 `doctor` 与真实 MCP 握手。
 
-1. 检查 Node.js、npm 和 Codex OAuth 文件。
-2. 使用 `npm install --save-exact` 安装固定版本。
-3. 备份 `%USERPROFILE%\.codex\config.toml`。
-4. 写入带有明确起止标记的 `chatgpt_bridge` MCP 配置。
-5. 运行上游 `doctor` 和真实 MCP `initialize` / `tools/list` 握手。
-
-先预览、不写文件：
+只预览目标、不写文件：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -WhatIf
 ```
 
-自定义位置：
+自定义安装目录：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
@@ -62,28 +72,32 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
   -CodexHome "$env:USERPROFILE\.codex"
 ```
 
-`-NodePath`、`-NpmPath` 和 `-SkipDoctor` 是诊断或自动化用的高级参数。日常安装不建议跳过 `doctor`。
+安装或修改 MCP 配置后，必须完全退出并重启 Codex。
 
-## 使用指定 Cockpit 账号生图
-
-如果需要每次生图都使用 `D:\CodexTools\codexID\codexID.txt` 中当前选定的 Cockpit 账号，可安装动态账号包装器：
+## 路线 B：安装 Cockpit 当前账号包装器
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps1 -WhatIf
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps1
 ```
 
-默认安装位置：
+默认入口：
 
 ```text
 D:\CodexTools\gpttoimage-session\generate-current-account.ps1
 ```
 
-安装器同时会备份并更新 `%USERPROFILE%\.codex\AGENTS.md` 中自己的标记块，让 Codex 在调用本地 ChatGPT 订阅生图时优先使用该包装器。原有 Agent 内容不会被删除；重复安装不会重复追加标记块。
+默认账号源：
 
-`codexID.txt` 必须是 Cockpit JSON 数组，并且恰好包含一个账号对象。包装器要求 `id_token`、`access_token`、`refresh_token`、`account_id` 和 `last_refresh` 字段，但不会打印这些字段的值。替换文件后，下一次调用会直接使用新账号，无需重启 Codex。
+```text
+D:\CodexTools\codexID\codexID.txt
+```
 
-先做只读校验：
+`codexID.txt` 必须是 UTF-8 Cockpit JSON 数组，并且恰好包含一个账号对象。包装器要求存在非空的 `id_token`、`access_token`、`refresh_token`、`account_id` 和 `last_refresh` 字段，但不会打印字段值。
+
+安装器还会备份并幂等更新 `%USERPROFILE%\.codex\AGENTS.md` 的专用管理块，明确把“本地订阅/当前账号生图”路由到该包装器。它不会删除其他 Agent 指令。
+
+只读校验账号文件与参数：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass `
@@ -93,7 +107,7 @@ powershell -NoProfile -ExecutionPolicy Bypass `
   -DryRun
 ```
 
-生成图片：
+实际生图：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass `
@@ -104,67 +118,76 @@ powershell -NoProfile -ExecutionPolicy Bypass `
   -Quality high
 ```
 
-包装器会为每次调用创建仅当前 Windows 用户可访问的临时认证文件，结束后立即删除。如果上游轮换刷新令牌，它只会把认证字段原子写回当前 Cockpit 文件，并保留其他 Cockpit 元数据。如果用户在生图过程中替换了账号文件，包装器会跳过写回，避免覆盖新账号。
+替换 `codexID.txt` 后，下一次调用会读取新账号，无需重启 Codex。包装器不会回退到 `%USERPROFILE%\.codex\auth.json`。
 
-参考图最多 8 张。多张参考图必须通过 `-Reference @('a.png','b.jpg')` 形式传入；本地参考图需要位于同一磁盘根目录，例如全部在 `D:\`。URL 和 data URL 不受本地磁盘根目录限制。
+参考图最多 8 个。多张本地参考图必须用 PowerShell 数组传入，并位于同一文件系统根目录：
 
-## 验证和使用
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command `
+  "& 'D:\CodexTools\gpttoimage-session\generate-current-account.ps1' `
+  -Prompt '结合两张参考图的主体与光影' `
+  -Out 'D:\Downloads\generated-images\result.png' `
+  -Reference @('D:\References\subject.png','D:\References\lighting.jpg')"
+```
+
+HTTP(S) URL 和 data URL 不受本地磁盘根目录限制。
+
+## 验证
+
+### 验证 MCP
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
 ```
 
-验证通过后，完全退出并重新启动 Codex，然后在新对话中输入：
+此命令只读验证 `install.ps1` 默认安装位置。如果 MCP 安装在其他目录，必须传入相同的 `-InstallDir`；它不会自动发现或修复另一个位置。
 
-```text
-先调用 chatgpt_bridge 的 health；如果正常，再生成一张 1536x1024 的电影感雨夜重庆街景，保存到 D:\Images\chongqing.png。
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1 `
+  -InstallDir "D:\Desktop\AI\chatgpt-bridge"
 ```
 
-更完整的参数见 [MCP API 文档](docs/API.md)，可复制提示词见 [示例](examples/prompts.md)。
+### 验证 Cockpit
 
-## 更新
+使用上一节的 `-DryRun` 检查格式和参数。需要确认真实上游连通性时，执行一次明确的低质量实际生图；Cockpit 路线没有 `health` 工具。
 
-项目固定上游版本，更新仓库后重新运行安装器即可幂等升级或修复配置：
+## 更新与卸载边界
+
+更新 MCP 安装：
 
 ```powershell
 git pull --ff-only
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-重复安装只会替换本项目的一个管理块，不会重复追加。
-
-## 卸载
-
-只移除 Codex MCP 配置，保留安装文件：
+只移除 MCP 管理块：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 ```
 
-同时删除安装目录：
+同时删除该命令所指向的 MCP 安装目录：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveFiles
 ```
 
-卸载器只移除以下标记之间的内容，并在修改前备份配置：
+`uninstall.ps1` **不会**删除 Cockpit 包装器、`codexID.txt` 或 Cockpit Agent 管理块。`install.ps1` 也**不会**安装或更新 Cockpit 包装器。
 
-```toml
-# >>> gpttoimage managed block >>>
-[mcp_servers.chatgpt_bridge]
-# ...
-# <<< gpttoimage managed block <<<
-```
+## 文档入口
+
+- [整体架构与路线选择](docs/ARCHITECTURE.md)
+- [调用接口与参数](docs/API.md)
+- [Windows 故障排查](docs/TROUBLESHOOTING.md)
+- [安全策略](SECURITY.md)
+- [可复制的 Codex 提示词](examples/prompts.md)
 
 ## 安全与限制
 
-- 安装器只检查 `auth.json` 是否存在；token 的读取和刷新由固定版本的上游程序处理。
-- Cockpit 包装器不会回退到 `%USERPROFILE%\.codex\auth.json`；指定账号失效时应替换 `D:\CodexTools\codexID\codexID.txt`。
-- 不要把 Cockpit 导出、运行时认证文件、Agent 备份或真实 token 加入 Git、日志、搜索请求或问题报告。
-- 不要提交、复制或公开 `auth.json`、配置备份和生成图片中的敏感内容。
+- 不要把 `auth.json`、Cockpit 导出、运行时认证文件、配置备份、Agent 备份或真实认证内容加入 Git、日志、搜索请求、聊天或问题报告。
+- 不要要求 AI 输出、复制、概述或诊断 token、邮箱、账号 ID、session 或临时认证内容。
 - 该方式依赖 ChatGPT OAuth 和上游行为，可能受到订阅范围、速率限制、地区、账户状态或服务变更影响。
-- 本项目不代表 OpenAI，也不保证网页订阅功能可以永久通过第三方桥接方式使用。
-- 遇到安装、认证、限流或回滚问题，请查看 [故障排查](docs/TROUBLESHOOTING.md)。
+- 本项目不代表 OpenAI，也不保证网页订阅能力可以永久通过第三方桥接方式使用。
 
 ## 上游与许可证
 
