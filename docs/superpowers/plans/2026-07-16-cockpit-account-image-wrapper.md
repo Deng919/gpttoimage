@@ -227,7 +227,7 @@ Defaults:
 CockpitPath     = 'D:\CodexTools\codexID\codexID.txt'
 RuntimeDirectory = "$env:LOCALAPPDATA\gpttoimage\session-runtime"
 NodePath        = 'C:\Users\xun\AppData\Local\Programs\nodejs\node.exe'
-BridgeCliPath   = 'D:\Desktop\AI相关\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
+BridgeCliPath   = 'D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
 ```
 
 The installed filename is `generate-current-account.ps1`. It imports `CockpitImage.psm1`, invokes `Invoke-CockpitImage`, and emits one compact JSON result.

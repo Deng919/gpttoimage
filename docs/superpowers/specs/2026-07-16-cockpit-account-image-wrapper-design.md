@@ -25,7 +25,7 @@ Zero accounts, multiple accounts, malformed JSON, a malformed JWT, or inconsiste
 - Installed wrapper: `D:\CodexTools\gpttoimage-session\generate-current-account.ps1`.
 - Account source: `D:\CodexTools\codexID\codexID.txt`.
 - Ephemeral runtime auth: a unique file below `%LOCALAPPDATA%\gpttoimage\session-runtime`, removed in `finally`.
-- Existing bridge CLI: `D:\Desktop\AI相关\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js`.
+- Existing bridge CLI: `D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js`.
 
 The repository never contains Cockpit exports, real tokens, generated runtime auth files, or generated images.
 
@@ -51,7 +51,7 @@ The repository never contains Cockpit exports, real tokens, generated runtime au
    ```
 
 6. Write it to a uniquely named temporary file and restrict access to the current Windows user.
-7. Set `CHATGPT_BRIDGE_AUTH_FILE` only in the child process environment and invoke the existing `chatgpt-bridge image` command with required `prompt`, absolute `out`, and validated optional `size`, `quality`, and reference arguments.
+7. Set `CHATGPT_BRIDGE_AUTH_FILE` only in the child process environment and invoke the existing `chatgpt-bridge image` command with required `prompt`, absolute `out`, and validated optional `size`, `quality`, and reference arguments. When local references are present, require one filesystem root and use their smallest common directory as the child working directory so the upstream attachment-root guard permits them.
 8. After the bridge exits, inspect the temporary auth file. If the bridge rotated tokens, atomically update only `id_token`, `access_token`, `refresh_token`, `account_id`, and `last_refresh` in the original Cockpit object. Preserve all other fields and the one-element array shape. Before write-back, confirm the source file still has the exact bytes read at the start of the call. If the user replaced it while generation was running, skip write-back so the newly selected account is never overwritten.
 9. Delete the temporary auth file in `finally`, on success and failure, then release the mutex.
 

@@ -106,6 +106,8 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 包装器会为每次调用创建仅当前 Windows 用户可访问的临时认证文件，结束后立即删除。如果上游轮换刷新令牌，它只会把认证字段原子写回当前 Cockpit 文件，并保留其他 Cockpit 元数据。如果用户在生图过程中替换了账号文件，包装器会跳过写回，避免覆盖新账号。
 
+参考图最多 8 张。多张参考图必须通过 `-Reference @('a.png','b.jpg')` 形式传入；本地参考图需要位于同一磁盘根目录，例如全部在 `D:\`。URL 和 data URL 不受本地磁盘根目录限制。
+
 ## 验证和使用
 
 ```powershell

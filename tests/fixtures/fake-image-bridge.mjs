@@ -63,6 +63,7 @@ if (process.env.FAKE_BRIDGE_CAPTURE) {
     references,
     auth_file_was_present: true,
     test_account_id: auth.tokens.account_id,
+    working_directory: process.cwd(),
     started,
     ended,
   }, null, 2) + '\n', 'utf8');

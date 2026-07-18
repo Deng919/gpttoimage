@@ -37,7 +37,8 @@ function New-CockpitAgentBlock {
         'This machine has a per-invocation Cockpit account wrapper for ChatGPT subscription/web-backed image generation.'
         ('- Wrapper: `{0}`' -f $WrapperPath)
         '- Account source: `D:\CodexTools\codexID\codexID.txt` (Cockpit JSON array containing exactly one selected account).'
-        '- For image generation through the local ChatGPT subscription, call the wrapper with `powershell -NoProfile -ExecutionPolicy Bypass -File <wrapper> -Prompt <text> -Out <absolute PNG>`, plus optional `-Size`, `-Quality`, and repeated `-Reference` values.'
+        '- For image generation through the local ChatGPT subscription, call the wrapper with `powershell -NoProfile -ExecutionPolicy Bypass -File <wrapper> -Prompt <text> -Out <absolute PNG>`, plus optional `-Size` and `-Quality`.'
+        '- `-Reference` accepts a PowerShell array of up to eight values. All local reference paths must be on the same filesystem root. For multiple references, use `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ''<wrapper>'' ... -Reference @(''a.png'',''b.png'')"`.'
         '- The wrapper re-reads the Cockpit file for every call. Replacing that file changes the account used by the next image generation without restarting Codex.'
         '- Never print, copy, summarize, or log token, email, account ID, session, or temporary auth contents.'
         '- Do not silently fall back to another account or image service when the wrapper reports an authentication or validation error.'

@@ -18,7 +18,7 @@ D:\CodexTools\gpttoimage-session\generate-current-account.ps1
 | `-Out` | string | 是 | 绝对 `.png` 路径 | 输出文件；父目录由 Bridge 创建。 |
 | `-Size` | string | 否 | `1024x1024` | `1024x1024`、`1024x1536`、`1536x1024` 或 `auto`。 |
 | `-Quality` | string | 否 | `high` | `low`、`medium`、`high` 或 `auto`。 |
-| `-Reference` | string[] | 否 | 最多 8 个 | 绝对本地文件路径、HTTP(S) URL 或 data URL。PowerShell 中可重复传值或传数组。 |
+| `-Reference` | string[] | 否 | 最多 8 个 | 绝对本地文件路径、HTTP(S) URL 或 data URL；本地文件必须位于同一磁盘根目录。多图时传 PowerShell 数组。 |
 | `-DryRun` | switch | 否 | 关闭 | 只校验 Cockpit 文件和参数，不调用上游，也不创建输出图片。 |
 
 默认依赖路径：
@@ -26,7 +26,7 @@ D:\CodexTools\gpttoimage-session\generate-current-account.ps1
 ```text
 Cockpit: D:\CodexTools\codexID\codexID.txt
 Node: C:\Users\xun\AppData\Local\Programs\nodejs\node.exe
-Bridge: D:\Desktop\AI相关\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js
+Bridge: D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js
 Runtime auth: %LOCALAPPDATA%\gpttoimage\session-runtime
 ```
 
@@ -50,6 +50,18 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 `auth_update` 可能为 `Unchanged`、`Updated` 或 `SkippedSourceChanged`。这些状态不含账号、邮箱或 token。失败时脚本向 stderr 写安全错误 JSON，并返回非零退出码。
 
 每次调用在读取 Cockpit 文件前获取按文件路径命名的 Windows mutex，因此同一账号文件的并发生图会串行执行。Bridge 刷新认证后，包装器验证新 token 的账号一致性并原子写回；如果源文件已经被替换，则不写回。
+
+多张本地参考图示例：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command `
+  "& 'D:\CodexTools\gpttoimage-session\generate-current-account.ps1' `
+  -Prompt '结合两张参考图的主体和光影' `
+  -Out 'D:\Downloads\generated-images\result.png' `
+  -Reference @('D:\Downloads\references\front.png','D:\Downloads\references\style.jpg')"
+```
+
+包装器会把 Bridge 子进程的工作目录设置为本地参考图的最小公共目录，使上游的附件根目录限制能够正确放行这些文件。不同磁盘根目录（例如同时使用 `C:\...` 和 `D:\...`）不能放在同一次调用中。
 
 ## `generate_image`
 

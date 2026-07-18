@@ -447,6 +447,7 @@ if (Get-Module -Name CockpitImage) {
             Assert-Equal '1536x1024' $captured.size 'size must be forwarded'
             Assert-Equal 'low' $captured.quality 'quality must be forwarded'
             Assert-Equal 2 @($captured.references).Count 'references must be forwarded'
+            Assert-Equal ([IO.Path]::GetFullPath($root)) $captured.working_directory 'child working directory must allow access to local references'
             Assert-True ([bool]$captured.auth_file_was_present) 'child must receive the runtime auth path'
             Assert-True ($null -eq $env:CHATGPT_BRIDGE_AUTH_FILE) 'parent process auth environment must remain unset'
             Assert-Equal 0 @(Get-ChildItem -LiteralPath $runtime -Filter 'auth-*.json' -File -ErrorAction SilentlyContinue).Count 'runtime auth must be removed after success'
@@ -610,7 +611,7 @@ if (Get-Module -Name CockpitImage) {
         }
     }
 
-    Invoke-Test 'Public wrapper default Bridge path survives Windows PowerShell 5.1 source decoding' {
+    Invoke-Test 'Public wrapper default Bridge path matches the current local installation' {
         $entry = Join-Path $repoRoot 'scripts\Invoke-CockpitImage.ps1'
         $tokens = $null
         $parseErrors = $null
@@ -618,10 +619,10 @@ if (Get-Module -Name CockpitImage) {
         $parameter = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'BridgeCliPath' }
         $expression = $parameter.DefaultValue.Extent.Text
         $evaluated = & ([scriptblock]::Create($expression))
-        $expected = 'D:\Desktop\AI' + [char]0x76F8 + [char]0x5173 + '\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
+        $expected = 'D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
 
         Assert-Equal 0 $parseErrors.Count 'entry script must parse without errors'
-        Assert-Equal $expected $evaluated 'Bridge default must retain the intended Unicode path under Windows PowerShell 5.1'
+        Assert-Equal $expected $evaluated 'Bridge default must match the current local installation path'
     }
 
     Invoke-Test 'Cockpit wrapper installer WhatIf performs no writes' {
@@ -663,6 +664,8 @@ if (Get-Module -Name CockpitImage) {
             Assert-True $firstContent.Contains($original.TrimEnd()) 'existing Agent instructions must be preserved'
             Assert-Equal 1 ([regex]::Matches($firstContent, [regex]::Escape('<!-- >>> gpttoimage cockpit wrapper >>> -->')).Count) 'one Agent managed block must exist'
             Assert-True $firstContent.Contains((Join-Path $installDir 'generate-current-account.ps1')) 'Agent block must name the installed wrapper'
+            Assert-True $firstContent.Contains('PowerShell array of up to eight values') 'Agent block must explain multi-reference array syntax'
+            Assert-True $firstContent.Contains('same filesystem root') 'Agent block must explain the local-reference root constraint'
             Assert-Equal 1 $backups.Count 'first changed install must create one Agent backup'
             Assert-Equal $original ([IO.File]::ReadAllText($backups[0].FullName, [Text.Encoding]::UTF8)) 'Agent backup bytes must preserve original text'
 

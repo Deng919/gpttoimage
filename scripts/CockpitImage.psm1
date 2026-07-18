@@ -547,6 +547,49 @@ function Get-CockpitMutexName {
     return "Local\gpttoimage-cockpit-$hash"
 }
 
+function Test-CockpitPathInsideDirectory {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Directory
+    )
+
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $fullDirectory = [IO.Path]::GetFullPath($Directory)
+    $prefix = $fullDirectory.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    return $fullPath.Equals($fullDirectory, [StringComparison]::OrdinalIgnoreCase) -or
+        $fullPath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-CockpitBridgeWorkingDirectory {
+    param(
+        [Parameter(Mandatory)][string]$BridgeCliPath,
+        [string[]]$Reference
+    )
+
+    $localReferences = @($Reference | Where-Object { $_ -notmatch '^(?i:https://|http://|data:)' })
+    if ($localReferences.Count -eq 0) {
+        return [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($BridgeCliPath))
+    }
+
+    $fullReferences = @($localReferences | ForEach-Object { [IO.Path]::GetFullPath($_) })
+    $filesystemRoot = [IO.Path]::GetPathRoot($fullReferences[0])
+    foreach ($path in $fullReferences) {
+        if ([IO.Path]::GetPathRoot($path) -ine $filesystemRoot) {
+            throw 'Local references must be on the same filesystem root.'
+        }
+    }
+
+    $commonDirectory = [IO.Path]::GetDirectoryName($fullReferences[0])
+    while (@($fullReferences | Where-Object { -not (Test-CockpitPathInsideDirectory -Path $_ -Directory $commonDirectory) }).Count -gt 0) {
+        $parent = [IO.Directory]::GetParent($commonDirectory)
+        if ($null -eq $parent) {
+            throw 'Could not determine a common directory for local references.'
+        }
+        $commonDirectory = $parent.FullName
+    }
+    return $commonDirectory
+}
+
 function Invoke-CockpitBridgeProcess {
     param(
         [Parameter(Mandatory)][string]$NodePath,
@@ -571,7 +614,7 @@ function Invoke-CockpitBridgeProcess {
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $NodePath
     $startInfo.Arguments = (@($arguments | ForEach-Object { ConvertTo-CockpitProcessArgument -Argument $_ }) -join ' ')
-    $startInfo.WorkingDirectory = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($BridgeCliPath))
+    $startInfo.WorkingDirectory = Get-CockpitBridgeWorkingDirectory -BridgeCliPath $BridgeCliPath -Reference $Reference
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardInput = $true
