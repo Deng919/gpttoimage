@@ -365,6 +365,102 @@ if (Get-Module -Name CockpitPool) {
         }
     }
 
+    Invoke-Test 'Exact queued selection fails safely if the selected account changes' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-exact-change-' + [guid]::NewGuid())
+        $holderJob = $null
+        $requestJob = $null
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            $accountFile = Join-Path $accounts 'selected.txt'
+            Write-TestJson -Path $accountFile -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_exact_original' -AccessAccountId 'acct_exact_original'),
+                (New-FakeCockpitAccount -AccountId 'acct_exact_other' -AccessAccountId 'acct_exact_other')
+            )
+
+            $poolModule = Get-Module CockpitPool
+            $snapshot = & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 1 } $accounts $accountFile
+            $originalKey = $snapshot.Candidates[0].AccountKey
+            $mutexName = & $poolModule { param($Key) Get-CockpitPoolAccountMutexName -AccountKey $Key } $originalKey
+            $holderReady = Join-Path $root 'holder-ready.txt'
+            $holderJob = Start-Job -ScriptBlock {
+                param($Name, $ReadyPath)
+                $mutex = New-Object Threading.Mutex($false, $Name)
+                $taken = $false
+                try {
+                    $taken = $mutex.WaitOne(0)
+                    if (-not $taken) { throw 'holder could not acquire test mutex' }
+                    [IO.File]::WriteAllText($ReadyPath, 'ready')
+                    Start-Sleep -Seconds 10
+                }
+                finally {
+                    if ($taken) { $mutex.ReleaseMutex() }
+                    $mutex.Dispose()
+                }
+            } -ArgumentList $mutexName,$holderReady
+
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path -LiteralPath $holderReady) -and $wait.Elapsed.TotalSeconds -lt 5) {
+                Start-Sleep -Milliseconds 50
+            }
+            Assert-True (Test-Path -LiteralPath $holderReady -PathType Leaf) 'separate process must hold the selected account mutex'
+
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $captureDir = Join-Path $root 'captures'
+            $requestReady = Join-Path $root 'request-ready.txt'
+            $out = Join-Path $root 'exact-change.png'
+            $requestJob = Start-Job -ScriptBlock {
+                param($PoolModule, $Accounts, $AccountFile, $Runtime, $Node, $Bridge, $Out, $CaptureDir, $ReadyPath)
+                $env:FAKE_BRIDGE_MODE = 'success'
+                $env:FAKE_BRIDGE_CAPTURE_DIR = $CaptureDir
+                Import-Module $PoolModule -Force -ErrorAction Stop
+                [IO.File]::WriteAllText($ReadyPath, 'ready')
+                try {
+                    $result = Invoke-CockpitPoolImage -Prompt 'exact change' -Out $Out -Quality low -AccountDirectory $Accounts -AccountFile $AccountFile -AccountIndex 1 -QueueTimeoutSeconds 5 -RuntimeRoot $Runtime -NodePath $Node -BridgeCliPath $Bridge
+                    return [pscustomobject]@{ ok = $true; message = ''; attempts = $result.attempts }
+                }
+                catch {
+                    return [pscustomobject]@{ ok = $false; message = $_.Exception.Message; attempts = 0 }
+                }
+            } -ArgumentList $poolModulePath,$accounts,$accountFile,(Join-Path $root 'runtime'),$node,$bridge,$out,$captureDir,$requestReady
+
+            $wait.Restart()
+            while (-not (Test-Path -LiteralPath $requestReady) -and $wait.Elapsed.TotalSeconds -lt 5) {
+                Start-Sleep -Milliseconds 50
+            }
+            Assert-True (Test-Path -LiteralPath $requestReady -PathType Leaf) 'request process must reach the exact invocation'
+            Start-Sleep -Milliseconds 750
+
+            Write-TestJson -Path $accountFile -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_exact_replacement' -AccessAccountId 'acct_exact_replacement'),
+                (New-FakeCockpitAccount -AccountId 'acct_exact_other' -AccessAccountId 'acct_exact_other')
+            )
+
+            $completed = Wait-Job -Job $requestJob -Timeout 15
+            Assert-True ($null -ne $completed) 'exact queued request must finish after selection changes'
+            $response = Receive-Job -Job $requestJob -ErrorAction Stop
+            Assert-True (-not [bool]$response.ok) 'exact queued selection must not drift to the replacement account'
+            Assert-True ($response.message -like '*selected Cockpit account changed while waiting*') 'selection change must report a generic safety error'
+            Assert-True (-not $response.message.Contains('acct_exact_original')) 'selection change error must not contain the original account identity'
+            Assert-True (-not $response.message.Contains('acct_exact_replacement')) 'selection change error must not contain the replacement account identity'
+            Assert-True (-not $response.message.Contains($accountFile)) 'selection change error must not contain the source path'
+            Assert-True (-not $response.message.Contains($originalKey)) 'selection change error must not contain the account key'
+            Assert-True (-not (Test-Path -LiteralPath $out)) 'selection change must not create an image output'
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $captureDir -Filter '*.json' -File -ErrorAction SilentlyContinue).Count 'selection change must not invoke Bridge'
+        }
+        finally {
+            foreach ($job in @($requestJob, $holderJob)) {
+                if ($job) {
+                    if ($job.State -eq 'Running') { Stop-Job -Job $job -ErrorAction SilentlyContinue }
+                    Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
     Invoke-Test 'Pool queue timeout is bounded and identity-free' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-timeout-' + [guid]::NewGuid())
         $holderJob = $null

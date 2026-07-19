@@ -222,6 +222,7 @@ function Enter-CockpitPoolCandidate {
         [Parameter(Mandatory)][string]$AccountDirectory,
         [string]$AccountFile,
         [Nullable[int]]$AccountIndex,
+        [string]$RequiredAccountKey,
         [string[]]$ExcludedAccountKeys = @(),
         [Parameter(Mandatory)][DateTimeOffset]$Deadline
     )
@@ -238,12 +239,20 @@ function Enter-CockpitPoolCandidate {
             $snapshot = Get-CockpitPoolSnapshot @snapshotParameters
         }
         catch {
+            if ($exactSelection -and -not [string]::IsNullOrWhiteSpace($RequiredAccountKey)) {
+                throw 'Selected Cockpit account changed while waiting.'
+            }
             if ($exactSelection -or -not [string]::IsNullOrWhiteSpace($AccountFile)) {
                 throw
             }
         }
 
         if ($null -ne $snapshot) {
+            if ($exactSelection -and
+                -not [string]::IsNullOrWhiteSpace($RequiredAccountKey) -and
+                ($snapshot.Candidates.Count -ne 1 -or $snapshot.Candidates[0].AccountKey -cne $RequiredAccountKey)) {
+                throw 'Selected Cockpit account changed while waiting.'
+            }
             $orderedCandidates = @($snapshot.Candidates | Sort-Object { Get-Random })
             foreach ($candidate in $orderedCandidates) {
                 $mutex = New-Object Threading.Mutex($false, (Get-CockpitPoolAccountMutexName -AccountKey $candidate.AccountKey))
@@ -265,6 +274,11 @@ function Enter-CockpitPoolCandidate {
                         -AccountIndex $AccountIndex `
                         -ExcludedAccountKeys $ExcludedAccountKeys
                     $fresh = Get-CockpitPoolSnapshot @freshParameters
+                    if ($exactSelection -and
+                        -not [string]::IsNullOrWhiteSpace($RequiredAccountKey) -and
+                        ($fresh.Candidates.Count -ne 1 -or $fresh.Candidates[0].AccountKey -cne $RequiredAccountKey)) {
+                        throw 'Selected Cockpit account changed while waiting.'
+                    }
                     $freshCandidate = @($fresh.Candidates | Where-Object { $_.AccountKey -ceq $candidate.AccountKey }) | Select-Object -First 1
                     if ($null -eq $freshCandidate) {
                         $mutex.ReleaseMutex()
@@ -368,6 +382,7 @@ function Invoke-CockpitPoolImage {
 
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($QueueTimeoutSeconds)
     $exactSelection = $null -ne $AccountIndex
+    $requiredAccountKey = if ($exactSelection) { [string]$initialSnapshot.Candidates[0].AccountKey } else { '' }
     $maximumAttempts = if ($exactSelection) { 1 } else { 2 }
     $attemptedKeys = New-Object System.Collections.Generic.List[string]
     $errors = New-Object System.Collections.Generic.List[string]
@@ -380,6 +395,7 @@ function Invoke-CockpitPoolImage {
                     -AccountDirectory $AccountDirectory `
                     -AccountFile $AccountFile `
                     -AccountIndex $AccountIndex `
+                    -RequiredAccountKey $requiredAccountKey `
                     -ExcludedAccountKeys @($attemptedKeys | ForEach-Object { $_ }) `
                     -Deadline $deadline
             }
