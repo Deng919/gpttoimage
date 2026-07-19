@@ -406,6 +406,114 @@ namespace GptToImage {
     [GptToImage.CockpitNativeFile]::Replace($Source, $Destination)
 }
 
+function Get-CockpitAccountKey {
+    param([Parameter(Mandatory)][string]$AccountId)
+
+    return Get-CockpitSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($AccountId))
+}
+
+function Get-CockpitSourceMutexName {
+    param([Parameter(Mandatory)][string]$SourcePath)
+
+    $normalized = [IO.Path]::GetFullPath($SourcePath).ToLowerInvariant()
+    $hash = Get-CockpitSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($normalized))
+    return "Local\gpttoimage-cockpit-file-$hash"
+}
+
+function Update-CockpitAccountEntryFromBridgeAuth {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$AccountKey,
+        [Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$OriginalFingerprint,
+        [Parameter(Mandatory)][string]$BridgeAuthPath
+    )
+
+    if (-not [IO.Path]::IsPathRooted($SourcePath)) {
+        throw 'Cockpit source path must be absolute.'
+    }
+
+    $normalizedKey = $AccountKey.ToUpperInvariant()
+    $normalizedFingerprint = $OriginalFingerprint.ToUpperInvariant()
+    $refreshed = Read-CockpitBridgeAuth -Path $BridgeAuthPath
+    $refreshedValidated = Assert-CockpitAccount -Account $refreshed
+    if ((Get-CockpitAccountKey -AccountId $refreshedValidated.AccessAccountId) -cne $normalizedKey) {
+        throw 'Refreshed authentication does not match the selected account.'
+    }
+
+    $refreshedFingerprint = Get-CockpitAccountFingerprint -Account $refreshed
+    if ($refreshedFingerprint -ceq $normalizedFingerprint) {
+        return [pscustomobject]@{ Status = 'Unchanged' }
+    }
+
+    $mutex = New-Object Threading.Mutex($false, (Get-CockpitSourceMutexName -SourcePath $SourcePath))
+    $lockTaken = $false
+    $temporaryPath = $null
+    try {
+        try {
+            $lockTaken = $mutex.WaitOne([TimeSpan]::FromMinutes(10))
+        }
+        catch [Threading.AbandonedMutexException] {
+            $lockTaken = $true
+        }
+        if (-not $lockTaken) {
+            throw 'Timed out waiting to update the Cockpit account source.'
+        }
+
+        try {
+            $latest = Read-CockpitDocument -Path $SourcePath
+        }
+        catch {
+            return [pscustomobject]@{ Status = 'SkippedSourceChanged' }
+        }
+
+        $matches = New-Object System.Collections.Generic.List[object]
+        foreach ($entry in @($latest.Document)) {
+            try {
+                if ($null -eq $entry -or $entry -isnot [psobject]) { continue }
+                $validated = Assert-CockpitAccount -Account $entry
+                if ((Get-CockpitAccountKey -AccountId $validated.AccessAccountId) -ceq $normalizedKey) {
+                    [void]$matches.Add($entry)
+                }
+            }
+            catch {
+                continue
+            }
+        }
+
+        if ($matches.Count -ne 1) {
+            return [pscustomobject]@{ Status = 'SkippedSourceChanged' }
+        }
+
+        $target = $matches[0]
+        if ((Get-CockpitAccountFingerprint -Account $target) -cne $normalizedFingerprint) {
+            return [pscustomobject]@{ Status = 'SkippedSourceChanged' }
+        }
+
+        foreach ($field in @('id_token', 'access_token', 'refresh_token', 'account_id', 'last_refresh')) {
+            $target.$field = [string]$refreshed.$field
+        }
+
+        $parent = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($SourcePath))
+        $leaf = [IO.Path]::GetFileName($SourcePath)
+        $temporaryPath = Join-Path $parent ("{0}.cockpit-write-{1}.tmp" -f $leaf, [guid]::NewGuid().ToString('N'))
+        $json = ConvertTo-Json -InputObject @($latest.Document) -Depth 20
+        [IO.File]::WriteAllText($temporaryPath, "$json`n", (New-Object Text.UTF8Encoding($false)))
+        Move-CockpitFileAtomically -Source $temporaryPath -Destination $SourcePath
+        $temporaryPath = $null
+        return [pscustomobject]@{ Status = 'Updated' }
+    }
+    finally {
+        if ($temporaryPath -and [IO.File]::Exists($temporaryPath)) {
+            [IO.File]::Delete($temporaryPath)
+        }
+        if ($lockTaken) {
+            $mutex.ReleaseMutex()
+        }
+        $mutex.Dispose()
+    }
+}
+
 function Update-CockpitAccountFromBridgeAuth {
     [CmdletBinding()]
     param(
@@ -822,6 +930,7 @@ Export-ModuleMember -Function @(
     'New-CockpitBridgeAuthFile'
     'Remove-CockpitBridgeAuthFile'
     'Remove-CockpitRuntimeAuthFiles'
+    'Update-CockpitAccountEntryFromBridgeAuth'
     'Update-CockpitAccountFromBridgeAuth'
     'Invoke-CockpitImage'
 )

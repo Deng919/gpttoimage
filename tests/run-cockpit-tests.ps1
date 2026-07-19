@@ -100,6 +100,31 @@ Invoke-Test 'Cockpit module imports' {
     Import-Module $modulePath -Force -ErrorAction Stop
 }
 
+function Set-TestBridgeRotation {
+    param(
+        [string]$AuthPath,
+        [string]$AccountId,
+        [string]$RefreshToken
+    )
+
+    $now = [DateTimeOffset]::UtcNow
+    $rotated = [ordered]@{
+        auth_mode = 'chatgpt'
+        tokens = [ordered]@{
+            id_token = New-FakeJwt -Claims @{ exp = $now.AddHours(2).ToUnixTimeSeconds() }
+            access_token = New-FakeJwt -Claims @{
+                exp = $now.AddHours(2).ToUnixTimeSeconds()
+                'https://api.openai.com/auth' = @{ chatgpt_account_id = $AccountId }
+            }
+            refresh_token = $RefreshToken
+            account_id = $AccountId
+        }
+        last_refresh = $now.AddMinutes(1).ToString('o')
+    }
+    Write-TestJson -Path $AuthPath -Value $rotated
+    return $rotated
+}
+
 Invoke-Test 'Cockpit pool module imports' {
     Import-Module $poolModulePath -Force -ErrorAction Stop
 }
@@ -551,6 +576,125 @@ if (Get-Module -Name CockpitImage) {
             Assert-Equal 'SkippedSourceChanged' $result.Status 'external source replacement must skip token write-back'
             Assert-Equal $replacementHash $after.RawHash 'replacement source bytes must remain exact'
             Assert-Equal 'acct_new_selected' $after.Account.account_id 'replacement account must remain selected'
+        }
+        finally {
+            if ($authPath) { Remove-CockpitBridgeAuthFile -Path $authPath }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Selected entry refresh follows account identity after array reordering' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-entry-reorder-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'accounts.txt'
+            $first = New-FakeCockpitAccount -AccountId 'acct_merge_first' -AccessAccountId 'acct_merge_first'
+            $second = New-FakeCockpitAccount -AccountId 'acct_merge_second' -AccessAccountId 'acct_merge_second'
+            Write-TestJson -Path $cockpitPath -Value @($first, $second)
+
+            $poolModule = Get-Module CockpitPool
+            $candidate = (& $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 2 } $root $cockpitPath).Candidates[0]
+            $authPath = New-CockpitBridgeAuthFile -Account $candidate.Account -RuntimeDirectory (Join-Path $root 'runtime')
+            [void](Set-TestBridgeRotation -AuthPath $authPath -AccountId 'acct_merge_second' -RefreshToken 'fake-merge-second-rotated')
+
+            Write-TestJson -Path $cockpitPath -Value @($second, $first)
+            $imageModule = Get-Module CockpitImage
+            $result = & $imageModule {
+                param($SourcePath, $AccountKey, $Fingerprint, $BridgeAuthPath)
+                Update-CockpitAccountEntryFromBridgeAuth -SourcePath $SourcePath -AccountKey $AccountKey -OriginalFingerprint $Fingerprint -BridgeAuthPath $BridgeAuthPath
+            } $cockpitPath $candidate.AccountKey $candidate.OriginalFingerprint $authPath
+
+            $document = Read-CockpitDocument -Path $cockpitPath
+            $updatedSecond = @($document.Document | Where-Object { $_.account_id -eq 'acct_merge_second' })[0]
+            $unchangedFirst = @($document.Document | Where-Object { $_.account_id -eq 'acct_merge_first' })[0]
+            $bytes = [IO.File]::ReadAllBytes($cockpitPath)
+
+            Assert-Equal 'Updated' $result.Status 'reordered target must still be updated'
+            Assert-Equal 'fake-merge-second-rotated' $updatedSecond.refresh_token 'target refresh token must be merged'
+            Assert-Equal 'fake-refresh-token' $unchangedFirst.refresh_token 'other account authentication must remain unchanged'
+            Assert-Equal 'keep-this' $updatedSecond.preserved_metadata 'target metadata must be preserved'
+            Assert-Equal 2 @($document.Document).Count 'multi-account array shape must be preserved'
+            Assert-True (-not ($bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191)) 'merged source must be UTF-8 without BOM'
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $root -Filter '*.cockpit-write-*.tmp' -File).Count 'merge temp file must not remain'
+        }
+        finally {
+            if ($authPath) { Remove-CockpitBridgeAuthFile -Path $authPath }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Two account refreshes merge into one source without lost updates' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-entry-two-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'accounts.txt'
+            Write-TestJson -Path $cockpitPath -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_merge_a' -AccessAccountId 'acct_merge_a'),
+                (New-FakeCockpitAccount -AccountId 'acct_merge_b' -AccessAccountId 'acct_merge_b')
+            )
+            $poolModule = Get-Module CockpitPool
+            $snapshot = & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File } $root $cockpitPath
+            $candidateA = @($snapshot.Candidates | Where-Object { $_.Account.account_id -eq 'acct_merge_a' })[0]
+            $candidateB = @($snapshot.Candidates | Where-Object { $_.Account.account_id -eq 'acct_merge_b' })[0]
+            $authA = New-CockpitBridgeAuthFile -Account $candidateA.Account -RuntimeDirectory (Join-Path $root 'runtime-a')
+            $authB = New-CockpitBridgeAuthFile -Account $candidateB.Account -RuntimeDirectory (Join-Path $root 'runtime-b')
+            [void](Set-TestBridgeRotation -AuthPath $authA -AccountId 'acct_merge_a' -RefreshToken 'fake-merge-a-rotated')
+            [void](Set-TestBridgeRotation -AuthPath $authB -AccountId 'acct_merge_b' -RefreshToken 'fake-merge-b-rotated')
+            $imageModule = Get-Module CockpitImage
+
+            $resultA = & $imageModule { param($P,$K,$F,$A) Update-CockpitAccountEntryFromBridgeAuth -SourcePath $P -AccountKey $K -OriginalFingerprint $F -BridgeAuthPath $A } $cockpitPath $candidateA.AccountKey $candidateA.OriginalFingerprint $authA
+            $resultB = & $imageModule { param($P,$K,$F,$A) Update-CockpitAccountEntryFromBridgeAuth -SourcePath $P -AccountKey $K -OriginalFingerprint $F -BridgeAuthPath $A } $cockpitPath $candidateB.AccountKey $candidateB.OriginalFingerprint $authB
+            $document = Read-CockpitDocument -Path $cockpitPath
+            $updatedA = @($document.Document | Where-Object { $_.account_id -eq 'acct_merge_a' })[0]
+            $updatedB = @($document.Document | Where-Object { $_.account_id -eq 'acct_merge_b' })[0]
+
+            Assert-Equal 'Updated' $resultA.Status 'first account refresh must update'
+            Assert-Equal 'Updated' $resultB.Status 'second account refresh must update despite first file change'
+            Assert-Equal 'fake-merge-a-rotated' $updatedA.refresh_token 'first refresh must remain after second write'
+            Assert-Equal 'fake-merge-b-rotated' $updatedB.refresh_token 'second refresh must be merged'
+            Assert-Equal 'keep-this' $updatedA.preserved_metadata 'first metadata must remain'
+            Assert-Equal 'keep-this' $updatedB.preserved_metadata 'second metadata must remain'
+        }
+        finally {
+            if ($authA) { Remove-CockpitBridgeAuthFile -Path $authA }
+            if ($authB) { Remove-CockpitBridgeAuthFile -Path $authB }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Selected entry refresh skips only target changes and tolerates other account changes' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-entry-skip-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'accounts.txt'
+            $first = New-FakeCockpitAccount -AccountId 'acct_skip_target' -AccessAccountId 'acct_skip_target'
+            $second = New-FakeCockpitAccount -AccountId 'acct_skip_other' -AccessAccountId 'acct_skip_other'
+            Write-TestJson -Path $cockpitPath -Value @($first, $second)
+            $poolModule = Get-Module CockpitPool
+            $candidate = (& $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 1 } $root $cockpitPath).Candidates[0]
+            $authPath = New-CockpitBridgeAuthFile -Account $candidate.Account -RuntimeDirectory (Join-Path $root 'runtime')
+            [void](Set-TestBridgeRotation -AuthPath $authPath -AccountId 'acct_skip_target' -RefreshToken 'fake-skip-rotated')
+            $imageModule = Get-Module CockpitImage
+
+            $second.preserved_metadata = 'changed-other-only'
+            Write-TestJson -Path $cockpitPath -Value @($first, $second)
+            $otherChanged = & $imageModule { param($P,$K,$F,$A) Update-CockpitAccountEntryFromBridgeAuth -SourcePath $P -AccountKey $K -OriginalFingerprint $F -BridgeAuthPath $A } $cockpitPath $candidate.AccountKey $candidate.OriginalFingerprint $authPath
+            Assert-Equal 'Updated' $otherChanged.Status 'other account metadata change must not block target merge'
+
+            Write-TestJson -Path $cockpitPath -Value @($first, $second)
+            $changedTarget = (ConvertTo-Json -InputObject $first -Depth 10) | ConvertFrom-Json
+            $changedTarget.refresh_token = 'user-replaced-target-refresh'
+            Write-TestJson -Path $cockpitPath -Value @($changedTarget, $second)
+            $targetChanged = & $imageModule { param($P,$K,$F,$A) Update-CockpitAccountEntryFromBridgeAuth -SourcePath $P -AccountKey $K -OriginalFingerprint $F -BridgeAuthPath $A } $cockpitPath $candidate.AccountKey $candidate.OriginalFingerprint $authPath
+            Assert-Equal 'SkippedSourceChanged' $targetChanged.Status 'target authentication change must skip merge'
+
+            Write-TestJson -Path $cockpitPath -Value @($second)
+            $targetMissing = & $imageModule { param($P,$K,$F,$A) Update-CockpitAccountEntryFromBridgeAuth -SourcePath $P -AccountKey $K -OriginalFingerprint $F -BridgeAuthPath $A } $cockpitPath $candidate.AccountKey $candidate.OriginalFingerprint $authPath
+            Assert-Equal 'SkippedSourceChanged' $targetMissing.Status 'missing target must skip merge'
+
+            Write-TestJson -Path $cockpitPath -Value @($first, $first, $second)
+            $targetDuplicated = & $imageModule { param($P,$K,$F,$A) Update-CockpitAccountEntryFromBridgeAuth -SourcePath $P -AccountKey $K -OriginalFingerprint $F -BridgeAuthPath $A } $cockpitPath $candidate.AccountKey $candidate.OriginalFingerprint $authPath
+            Assert-Equal 'SkippedSourceChanged' $targetDuplicated.Status 'duplicated target must skip merge'
         }
         finally {
             if ($authPath) { Remove-CockpitBridgeAuthFile -Path $authPath }
