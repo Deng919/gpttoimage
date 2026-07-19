@@ -813,6 +813,8 @@ function Invoke-CockpitImage {
 }
 
 Export-ModuleMember -Function @(
+    'Read-CockpitDocument'
+    'Get-CockpitAccountFingerprint'
     'Read-CockpitAccount'
     'ConvertFrom-CockpitJwt'
     'Get-CockpitJwtAccountId'

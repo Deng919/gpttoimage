@@ -94,9 +94,120 @@ function Write-TestJson {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $modulePath = Join-Path $repoRoot 'scripts\CockpitImage.psm1'
+$poolModulePath = Join-Path $repoRoot 'scripts\CockpitPool.psm1'
 
 Invoke-Test 'Cockpit module imports' {
     Import-Module $modulePath -Force -ErrorAction Stop
+}
+
+Invoke-Test 'Cockpit pool module imports' {
+    Import-Module $poolModulePath -Force -ErrorAction Stop
+}
+
+if (Get-Module -Name CockpitPool) {
+    Invoke-Test 'Pool discovery scans top-level TXT files and keeps valid unique accounts' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-discovery-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            [void][IO.Directory]::CreateDirectory((Join-Path $root 'nested'))
+            $invalidEntry = New-FakeCockpitAccount -AccountId 'acct_invalid_entry' -AccessAccountId 'acct_invalid_entry'
+            $invalidEntry.Remove('refresh_token')
+
+            Write-TestJson -Path (Join-Path $root 'first.txt') -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_pool_one' -AccessAccountId 'acct_pool_one'),
+                $invalidEntry,
+                (New-FakeCockpitAccount -AccountId 'acct_pool_duplicate' -AccessAccountId 'acct_pool_duplicate')
+            )
+            Write-TestJson -Path (Join-Path $root 'second.txt') -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_pool_two' -AccessAccountId 'acct_pool_two'),
+                (New-FakeCockpitAccount -AccountId 'acct_pool_duplicate' -AccessAccountId 'acct_pool_duplicate')
+            )
+            [IO.File]::WriteAllText((Join-Path $root 'malformed.txt'), '[{"x":1}', (New-Object Text.UTF8Encoding($false)))
+            [IO.File]::WriteAllText((Join-Path $root 'object.txt'), '{"x":1}', (New-Object Text.UTF8Encoding($false)))
+            Write-TestJson -Path (Join-Path $root 'nested\hidden.txt') -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_pool_hidden' -AccessAccountId 'acct_pool_hidden')
+            )
+            [IO.File]::WriteAllText((Join-Path $root 'ignored.json'), 'not relevant', (New-Object Text.UTF8Encoding($false)))
+
+            $poolModule = Get-Module CockpitPool
+            $snapshot = & $poolModule { param($Directory) Get-CockpitPoolSnapshot -AccountDirectory $Directory } $root
+
+            Assert-Equal 4 $snapshot.FilesScanned 'only top-level TXT files must be scanned'
+            Assert-Equal 3 $snapshot.ValidAccounts 'three valid unique accounts must remain'
+            Assert-Equal 2 $snapshot.InvalidFiles 'malformed and non-array files must be counted'
+            Assert-Equal 1 $snapshot.InvalidEntries 'one invalid array entry must be counted'
+            Assert-Equal 1 $snapshot.DuplicateAccounts 'one duplicate account must be counted'
+            Assert-Equal 3 @($snapshot.Candidates).Count 'candidate list must contain unique accounts only'
+            Assert-True (-not (@($snapshot.Candidates.Account.account_id) -contains 'acct_pool_hidden')) 'nested TXT files must be ignored'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Pool duplicate source selection is deterministic and selector modes are exact' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-select-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $aPath = Join-Path $root 'a.txt'
+            $zPath = Join-Path $root 'z.txt'
+            Write-TestJson -Path $zPath -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_pool_same' -AccessAccountId 'acct_pool_same')
+            )
+            Write-TestJson -Path $aPath -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_pool_same' -AccessAccountId 'acct_pool_same'),
+                (New-FakeCockpitAccount -AccountId 'acct_pool_selected' -AccessAccountId 'acct_pool_selected')
+            )
+
+            $poolModule = Get-Module CockpitPool
+            $all = & $poolModule { param($Directory) Get-CockpitPoolSnapshot -AccountDirectory $Directory } $root
+            $duplicateCandidate = @($all.Candidates | Where-Object { $_.Account.account_id -eq 'acct_pool_same' })[0]
+            Assert-Equal ([IO.Path]::GetFullPath($aPath)) $duplicateCandidate.SourcePath 'canonical duplicate source must use sorted path order'
+
+            $fileOnly = & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File } $root $aPath
+            Assert-Equal 2 $fileOnly.ValidAccounts 'AccountFile must restrict discovery to one file'
+
+            $exact = & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 2 } $root $aPath
+            Assert-Equal 1 $exact.ValidAccounts 'AccountIndex must select one entry'
+            Assert-Equal 'acct_pool_selected' $exact.Candidates[0].Account.account_id 'one-based AccountIndex must select the requested entry'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Pool explicit selection errors fail without credential or identity text' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-errors-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $validPath = Join-Path $root 'valid.txt'
+            $invalidPath = Join-Path $root 'invalid.txt'
+            $jsonPath = Join-Path $root 'account.json'
+            Write-TestJson -Path $validPath -Value @((New-FakeCockpitAccount -AccountId 'acct_pool_secret_id' -AccessAccountId 'acct_pool_secret_id'))
+            [IO.File]::WriteAllText($invalidPath, '[{"email":"private@example.invalid","access_token":"secret-pool-token"}]', (New-Object Text.UTF8Encoding($false)))
+            [IO.File]::WriteAllText($jsonPath, '[]', (New-Object Text.UTF8Encoding($false)))
+            $poolModule = Get-Module CockpitPool
+
+            Assert-ThrowsLike { & $poolModule { param($Directory) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountIndex 1 } $root } '*requires AccountFile*' 'AccountIndex alone must fail'
+            Assert-ThrowsLike { & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File } $root (Join-Path $root 'missing.txt') } '*not found*' 'missing AccountFile must fail'
+            Assert-ThrowsLike { & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File } $root $jsonPath } '*TXT*' 'non-TXT AccountFile must fail'
+            Assert-ThrowsLike { & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 2 } $root $validPath } '*out of range*' 'out-of-range index must fail'
+
+            try {
+                & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 1 } $root $invalidPath
+                throw 'invalid exact entry must fail'
+            }
+            catch {
+                $message = $_.Exception.Message
+                Assert-True (-not $message.Contains('private@example.invalid')) 'error must not contain email'
+                Assert-True (-not $message.Contains('secret-pool-token')) 'error must not contain token'
+                Assert-True (-not $message.Contains('acct_pool_secret_id')) 'error must not contain account identity'
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
 }
 
 if (Get-Module -Name CockpitImage) {
