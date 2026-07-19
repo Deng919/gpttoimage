@@ -5,7 +5,8 @@
   "description": "Windows adapters for Codex MCP and per-invocation Cockpit account image generation",
   "license": "MIT",
   "scripts": {
-    "test": "powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-tests.ps1 && powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-cockpit-tests.ps1",
+    "test": "node --test ./tests/mcp-proxy.test.mjs && powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-tests.ps1 && powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-cockpit-tests.ps1",
+    "test:proxy": "node --test ./tests/mcp-proxy.test.mjs",
     "test:cockpit": "powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-cockpit-tests.ps1",
     "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File ./verify.ps1"
   },
