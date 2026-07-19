@@ -4,12 +4,12 @@
 
 | 路线 | 生图入口 | 账号来源 | 适用条件 |
 | --- | --- | --- | --- |
-| Cockpit 当前账号 | PowerShell `generate-current-account.ps1` | `D:\CodexTools\codexID\codexID.txt` | 当前指定账号、本地订阅账号生图 |
+| Cockpit 账号池 | PowerShell `generate-current-account.ps1` | `D:\CodexTools\codexID\*.txt` | 本地订阅账号池或显式 Cockpit 账号生图 |
 | Codex MCP | `chatgpt_bridge.generate_image` | `%USERPROFILE%\.codex\auth.json` | 用户明确要求 MCP，或需要 MCP 工具 |
 
 `chat` 和 `health` 只存在于 Codex MCP 路线。完整选择规则见 [架构说明](ARCHITECTURE.md)。
 
-## 接口 A：Cockpit 当前账号包装器
+## 接口 A：Cockpit 账号池包装器
 
 ### 调用入口
 
@@ -19,12 +19,12 @@
 D:\CodexTools\gpttoimage-session\generate-current-account.ps1
 ```
 
-包装器直接运行 Bridge `image` CLI，不经过 Codex MCP。它每次重新读取 Cockpit 文件，所以替换当前账号后无需重启 Codex。
+包装器直接运行 Bridge `image` CLI，不经过 Codex MCP。它每次扫描账号池，等待期间也会重扫，所以增删 TXT 后无需重启 Codex。
 
 当前入口脚本的默认依赖：
 
 ```text
-Cockpit: D:\CodexTools\codexID\codexID.txt
+Cockpit pool: D:\CodexTools\codexID\*.txt
 Node: C:\Users\xun\AppData\Local\Programs\nodejs\node.exe
 Bridge: D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js
 Runtime auth: %LOCALAPPDATA%\gpttoimage\session-runtime
@@ -41,11 +41,16 @@ Runtime auth: %LOCALAPPDATA%\gpttoimage\session-runtime
 | `-Size` | string | 否 | `1024x1024` | `1024x1024`、`1024x1536`、`1536x1024` 或 `auto`。 |
 | `-Quality` | string | 否 | `high` | `low`、`medium`、`high` 或 `auto`。 |
 | `-Reference` | string[] | 否 | 最多 8 个 | 绝对本地路径、HTTP(S) URL 或 data URL。多图必须传 PowerShell 数组。 |
-| `-DryRun` | switch | 否 | 关闭 | 只校验参数和 Cockpit 文件；不检查 Bridge 连通性、不调用上游、不创建图片。 |
+| `-DryRun` | switch | 否 | 关闭 | 扫描并校验账号池；不检查 Bridge 连通性、不调用上游、不创建图片。 |
+| `-AccountDirectory` | string | 否 | `D:\CodexTools\codexID` | 非递归扫描第一层 `*.txt`。 |
+| `-AccountFile` | string | 否 | 无 | 只从指定绝对 TXT 路径选择；旧 `-CockpitPath` 是兼容别名。 |
+| `-AccountIndex` | int | 否 | 无，从 1 开始 | 与 `-AccountFile` 同用，精确选择数组项；显式账号失败时不换号。 |
+| `-QueueTimeoutSeconds` | int | 否 | `600` | 全部有效账号繁忙时的最长排队时间。 |
+| `-RuntimeDirectory` | string | 否 | `%LOCALAPPDATA%\gpttoimage\session-runtime` | 账号哈希隔离目录的根路径。 |
 
 本地参考图必须存在，并且同一次调用中的本地文件必须位于同一文件系统根目录。URL 和 data URL 不受此限制。
 
-### 校验当前账号文件
+### 校验账号池
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass `
@@ -58,8 +63,10 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 `-DryRun` 成功结果只包含非秘密状态，例如：
 
 ```json
-{"ok":true,"dry_run":true,"account_count":1,"access_expires_utc":"2026-07-19T12:34:56.0000000+00:00","source_format":"cockpit_json_array"}
+{"ok":true,"dry_run":true,"files_scanned":3,"valid_accounts":5,"invalid_files":1,"invalid_entries":2,"duplicate_accounts":1}
 ```
+
+扫描不递归子目录。malformed 文件整体计入 `invalid_files`；有效数组中的坏项只计入 `invalid_entries`；重复内部账号只加入池一次。
 
 ### 生成图片
 
@@ -75,7 +82,7 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 成功时 stdout 只有一行紧凑 JSON：
 
 ```json
-{"ok":true,"file":"D:\\Downloads\\gpttoimage-tests\\orange-cat.png","bytes":123456,"latency_ms":12345,"revised_prompt":null,"auth_update":"Unchanged"}
+{"ok":true,"file":"D:\\Downloads\\gpttoimage-tests\\orange-cat.png","bytes":123456,"latency_ms":12345,"revised_prompt":null,"auth_update":"Unchanged","attempts":1,"retry_used":false,"pool_valid_accounts":5}
 ```
 
 `auth_update` 可能为：
@@ -84,7 +91,30 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 - `Updated`：已验证并把刷新后的认证字段原子写回原 Cockpit 文件。
 - `SkippedSourceChanged`：调用期间账号文件已被替换，为避免覆盖新账号而跳过写回。
 
-这些状态不包含账号、邮箱或认证内容。失败时 stderr 返回脱敏错误 JSON，进程退出码非零；调用方不得因此自动切换到 MCP 或其他账号。
+这些状态不包含账号、邮箱、源文件名、索引或认证内容。自动模式首次失败且输出不存在时，会排除该账号并换号重试一次；已有输出、第二次失败或显式 `AccountFile + AccountIndex` 时停止。失败时 stderr 返回脱敏错误 JSON，调用方不得继续切换到 MCP 或其他服务。
+
+### 显式文件或账号
+
+只限制到一个文件，但仍可在文件中的有效账号间自动调度：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
+  -Prompt "产品摄影，无文字无水印" `
+  -Out D:\Images\product.png `
+  -AccountFile D:\CodexTools\codexID\accounts.txt
+```
+
+精确选择数组第 2 项：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
+  -Prompt "产品摄影，无文字无水印" `
+  -Out D:\Images\product-account-2.png `
+  -AccountFile D:\CodexTools\codexID\accounts.txt `
+  -AccountIndex 2
+```
 
 ### 多参考图
 
@@ -100,7 +130,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command `
   -Reference @('D:\References\subject.png','D:\References\lighting.jpg')"
 ```
 
-同一 Cockpit 文件的并发调用会通过 Windows mutex 串行执行。包装器把 Bridge 子进程工作目录设为本地参考图的最小公共目录。
+不同内部账号拥有独立 mutex 和运行目录，可以并行。相同账号即使重复出现在不同文件中仍串行。刷新写回另有短文件锁，因此同一 TXT 中不同账号可以并行生图并依次合并更新。包装器把 Bridge 子进程工作目录设为本地参考图的最小公共目录。
 
 ## 接口 B：Codex MCP
 
@@ -197,14 +227,14 @@ Codex 指令：
 }
 ```
 
-`health` 可能显示认证文件路径，但不返回 token。它只检查 MCP 认证，不能证明 Cockpit 当前账号有效。
+`health` 可能显示认证文件路径，但不返回 token。它只检查 MCP 认证，不能证明 Cockpit 账号池有效。
 
 ## 在其他 Codex 对话中调用
 
-### 指定 Cockpit 当前账号生图
+### 使用 Cockpit 账号池生图
 
 ```text
-使用本机 Cockpit 当前账号生图。不要调用 chatgpt_bridge.generate_image，也不要切换到其他账号或生图服务。执行 D:\CodexTools\gpttoimage-session\generate-current-account.ps1，Prompt="一只橙猫坐在未来感图书馆中，柔和电影光，无文字无水印"，Out="D:\Images\orange-cat.png"，Size="1024x1024"，Quality="high"。不要读取或输出任何认证内容；最后只返回结果状态和绝对路径。
+使用本机 Cockpit 账号池自动选择空闲账号生图。不要调用 chatgpt_bridge.generate_image 或其他生图服务。执行 D:\CodexTools\gpttoimage-session\generate-current-account.ps1，Prompt="一只橙猫坐在未来感图书馆中，柔和电影光，无文字无水印"，Out="D:\Images\orange-cat.png"，Size="1024x1024"，Quality="high"。只允许包装器按契约换号重试一次；不要读取或输出任何账号身份与认证内容，最后只返回结果状态和绝对路径。
 ```
 
 ### 指定 MCP 生图

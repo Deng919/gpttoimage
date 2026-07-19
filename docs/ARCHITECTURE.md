@@ -7,7 +7,7 @@
 `gpttoimage` 不是单一入口，而是两个独立适配层：
 
 - **Codex MCP**：把 Bridge 作为 Codex MCP 服务运行，认证来自 Codex `auth.json`。
-- **Cockpit 当前账号包装器**：每次调用前读取 Cockpit 当前账号，创建临时 Bridge 认证文件，然后直接执行 Bridge 的 `image` CLI。
+- **Cockpit 账号池包装器**：每次调用前扫描本地 Cockpit TXT 池，锁定一个空闲账号，创建隔离的临时 Bridge 认证文件，然后直接执行 Bridge 的 `image` CLI。
 
 两条路线可以使用同一个 `node.exe` 和同一个 `dist\cli.js`，但这不表示它们共享认证源、调用入口、验证命令或重载行为。
 
@@ -21,8 +21,9 @@ flowchart LR
         MC --> UP1["ChatGPT 上游"]
     end
 
-    subgraph B["路线 B：Cockpit 当前账号"]
-        PW["generate-current-account.ps1"] --> CJ["codexID.txt"]
+    subgraph B["路线 B：Cockpit 账号池"]
+        PW["generate-current-account.ps1"] --> CJ["codexID/*.txt"]
+        PW --> PL["CockpitPool 调度与账号锁"]
         PW --> TA["受限临时 auth"]
         TA --> IC["Bridge CLI: image"]
         IC --> UP2["ChatGPT 上游"]
@@ -38,7 +39,7 @@ flowchart LR
 按以下顺序选择，命中后停止：
 
 1. 用户明确指定工具或路线：使用用户指定项。
-2. 用户要求使用“当前指定账号”“Cockpit 当前账号”或本地订阅账号生图：使用 Cockpit 包装器。
+2. 用户要求使用 Cockpit 账号池、显式 Cockpit 账号或本地订阅账号生图：使用 Cockpit 包装器。
 3. 用户要求 `chat`、`health` 或明确要求 MCP：使用 `chatgpt_bridge` MCP。
 4. 普通生图请求：遵守当前 Agent 指令；安装 Cockpit Agent 管理块后，本地订阅生图使用 Cockpit 包装器。
 
@@ -69,37 +70,41 @@ MCP 提供：
 
 `verify.ps1` 没有修复逻辑。它默认验证 `%LOCALAPPDATA%\gpttoimage\chatgpt-bridge`；如果 MCP 指向其他 Bridge 目录，必须显式传入同一个 `-InstallDir` 和必要的 `-NodePath`。
 
-## 路线 B：Cockpit 当前账号包装器
+## 路线 B：Cockpit 账号池包装器
 
 ### 组件与职责
 
 | 组件 | 当前仓库默认值 | 职责 |
 | --- | --- | --- |
 | 安装器 | `install-cockpit-wrapper.ps1` | 安装包装器并管理全局 Agent 路由块 |
-| 包装器入口 | `D:\CodexTools\gpttoimage-session\generate-current-account.ps1` | 校验参数、读取账号、调用模块并输出安全 JSON |
-| 账号源 | `D:\CodexTools\codexID\codexID.txt` | Cockpit JSON 数组，恰好一个选定账号 |
+| 包装器入口 | `D:\CodexTools\gpttoimage-session\generate-current-account.ps1` | 校验参数、调度账号、调用单账号模块并输出安全 JSON |
+| 账号池模块 | `CockpitPool.psm1` | 扫描、过滤、去重、锁定、排队和一次换号重试 |
+| 单账号模块 | `CockpitImage.psm1` | 临时认证、Bridge 调用、脱敏和刷新合并写回 |
+| 账号源 | `D:\CodexTools\codexID\*.txt` | 顶层 Cockpit JSON 数组；每个文件可含多个账号 |
 | Bridge CLI | `D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js` | 由当前入口脚本的默认参数指定，直接执行 `image` 命令 |
 | Node | `C:\Users\xun\AppData\Local\Programs\nodejs\node.exe` | 由当前入口脚本的默认参数指定 |
 | 临时认证目录 | `%LOCALAPPDATA%\gpttoimage\session-runtime` | 保存单次调用的受限临时认证文件 |
 
 这些是**当前仓库随附入口脚本的默认值**，不是 `install.ps1` 的 MCP 默认安装值。修改源入口脚本的默认参数或使用模块级参数可以部署到其他路径。
 
-### 单次调用流程
+### 账号发现与单次调用流程
 
 1. 校验提示词、绝对 PNG 输出路径、尺寸、质量和参考输入。
-2. 按 Cockpit 文件绝对路径获取 Windows mutex；同一账号文件的并发调用串行执行。
-3. 重新读取并校验恰好一个 Cockpit 账号。
-4. 在受限运行时目录创建单次临时认证文件。
-5. 设置 `CHATGPT_BRIDGE_AUTH_FILE`，直接执行 Bridge `image` 命令。
-6. 若 Bridge 刷新认证，验证账号一致性后，仅更新五个认证字段并原子写回。
-7. 若调用期间用户替换了 Cockpit 文件，跳过写回，避免覆盖新账号。
-8. 无论成功或失败，删除本次临时认证文件并释放 mutex。
+2. 非递归扫描账号目录第一层全部 `*.txt`；跳过 malformed 文件和无效数组项，按内部账号声明去重。
+3. 随机化有效候选并非阻塞尝试账号 mutex。不同账号可并行，同一账号跨文件重复时仍串行。
+4. 全部繁忙时每 250 ms 重扫，默认等待最多 600 秒，新加入的账号可在等待期间生效。
+5. 锁定账号后重新读取来源并验证目标仍然存在。
+6. 在 `%LOCALAPPDATA%\gpttoimage\session-runtime\<账号哈希>` 创建受限临时认证，直接执行 Bridge `image` 命令。
+7. 若 Bridge 刷新认证，使用文件级短锁重新读取最新数组，通过内部账号声明定位目标，只合并五个认证字段并原子写回。
+8. 其他账号或元数据变化不会阻止合并；目标账号被替换、删除、复制或自行变化时跳过写回。
+9. 首次调用失败且输出不存在时，自动模式排除已尝试账号并换号重试一次。显式 `AccountFile + AccountIndex` 不换号。
+10. 无论成功或失败，删除本账号临时认证并释放账号 mutex。
 
-包装器不会读取或回退到 `%USERPROFILE%\.codex\auth.json`。替换 Cockpit 文件后，下一次调用立即生效，不需要重启 Codex。
+包装器不会读取或回退到 `%USERPROFILE%\.codex\auth.json`。增删账号池文件后无需重启 Codex。
 
 ### `-DryRun` 的边界
 
-`-DryRun` 会校验普通参数、Cockpit JSON 结构、必需字段和 JWT 元数据。它不会检查 Node 或 Bridge CLI 是否存在，不会调用上游，也不会创建输出图片。因此它不是端到端连接检查；要验证真实连通性，需要执行一次明确的低质量实际生图。
+`-DryRun` 会校验普通参数并扫描账号池，返回文件数、有效账号数、无效文件数、无效项数和重复账号数。它不会获取账号执行锁、检查 Node 或 Bridge CLI、调用上游或创建输出图片。因此它不是端到端连接检查；要验证真实连通性，需要执行一次明确的低质量实际生图。
 
 ## 参考图限制
 

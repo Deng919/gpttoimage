@@ -3,7 +3,7 @@
 `gpttoimage` 是非官方 Windows 封装，用 [`chatgpt-bridge`](https://github.com/l0z4n0-a1/chatgpt-bridge) 把 ChatGPT 订阅能力接入 Codex。本项目提供两条**独立调用路线**：
 
 1. **Codex MCP 路线**：在对话中调用 `chatgpt_bridge.generate_image`、`chat` 和 `health`。
-2. **Cockpit 当前账号路线**：执行 PowerShell 包装器，每次生图都重新读取当前选定的 Cockpit 账号。
+2. **Cockpit 账号池路线**：执行 PowerShell 包装器，每次扫描本地 Cockpit TXT 池并选择一个空闲账号。
 
 两条路线可以指向同一个 Bridge CLI，但不会共享入口或认证选择逻辑。完整边界见 [架构说明](docs/ARCHITECTURE.md)。
 
@@ -11,15 +11,15 @@
 
 | 你的需求 | 应使用的路线 | 调用入口 | 账号来源 | 检查命令 | 是否需要重启 Codex |
 | --- | --- | --- | --- | --- | --- |
-| 使用当前指定的 Cockpit 账号生图 | Cockpit 当前账号 | `generate-current-account.ps1` | `D:\CodexTools\codexID\codexID.txt` | 包装器 `-DryRun` | 换账号后不需要 |
+| 使用本地 Cockpit 账号池生图 | Cockpit 账号池 | `generate-current-account.ps1` | `D:\CodexTools\codexID\*.txt` | 包装器 `-DryRun` | 增删账号后不需要 |
 | 调用 `chat` 或 `health` | Codex MCP | `chatgpt_bridge.chat` / `health` | `%USERPROFILE%\.codex\auth.json` | `verify.ps1` | MCP 配置变化后需要 |
 | 用户明确要求 `chatgpt_bridge.generate_image` | Codex MCP | `chatgpt_bridge.generate_image` | `%USERPROFILE%\.codex\auth.json` | `verify.ps1` | MCP 配置变化后需要 |
-| 只说“用本地 ChatGPT 订阅生图”，且已安装 Cockpit Agent 规则 | Cockpit 当前账号 | `generate-current-account.ps1` | 当前 Cockpit 文件 | 包装器 `-DryRun` | 不需要 |
+| 只说“用本地 ChatGPT 订阅生图”，且已安装 Cockpit Agent 规则 | Cockpit 账号池 | `generate-current-account.ps1` | 当前账号池 | 包装器 `-DryRun` | 不需要 |
 
 关键规则：
 
 - 用户明确指定路线时，以用户选择为准。
-- Cockpit 路线失败时，不得静默改用 MCP、另一个账号或其他生图服务。
+- Cockpit 路线只能执行公开的“一次换号重试”契约；最终失败时不得继续改用 MCP、更多账号或其他生图服务。
 - MCP 路线失败时，也不得静默改用 Cockpit。
 - `verify.ps1` **只读验证 MCP**；它不修复配置，也不检查 Cockpit 包装器。
 - Cockpit 的 `-DryRun` **只校验参数与账号文件**；它不调用上游，不是端到端连通性测试。
@@ -32,7 +32,7 @@
 - Node.js 22 或更高版本。
 - ChatGPT 账户具备相应功能和可用额度。
 
-MCP 安装还需要 `npm.cmd` 和已登录 Codex 的 `%USERPROFILE%\.codex\auth.json`。Cockpit 路线还需要符合要求的单账号 Cockpit JSON 文件。
+MCP 安装还需要 `npm.cmd` 和已登录 Codex 的 `%USERPROFILE%\.codex\auth.json`。Cockpit 路线还需要账号目录中至少一个包含有效账号的 Cockpit JSON 数组 TXT。
 
 ```powershell
 node --version
@@ -74,7 +74,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
 
 安装或修改 MCP 配置后，必须完全退出并重启 Codex。
 
-## 路线 B：安装 Cockpit 当前账号包装器
+## 路线 B：安装 Cockpit 账号池包装器
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps1 -WhatIf
@@ -87,15 +87,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps
 D:\CodexTools\gpttoimage-session\generate-current-account.ps1
 ```
 
-默认账号源：
+默认账号目录：
 
 ```text
-D:\CodexTools\codexID\codexID.txt
+D:\CodexTools\codexID\*.txt
 ```
 
-`codexID.txt` 必须是 UTF-8 Cockpit JSON 数组，并且恰好包含一个账号对象。包装器要求存在非空的 `id_token`、`access_token`、`refresh_token`、`account_id` 和 `last_refresh` 字段，但不会打印字段值。
+包装器只扫描目录第一层的 `*.txt`，不递归子目录，也不按文件名分配优先级。每个 TXT 必须是 UTF-8 Cockpit JSON 数组，可以包含零个、一个或多个账号对象。格式错误的文件和无效数组项会被跳过；只要池中仍有有效账号就可继续。账号必须具有非空的 `id_token`、`access_token`、`refresh_token`、`account_id` 和 `last_refresh` 字段，但包装器不会打印字段值。
 
-安装器还会备份并幂等更新 `%USERPROFILE%\.codex\AGENTS.md` 的专用管理块，明确把“本地订阅/当前账号生图”路由到该包装器。它不会删除其他 Agent 指令。
+安装器还会备份并幂等更新 `%USERPROFILE%\.codex\AGENTS.md` 的专用管理块，明确把“本地订阅生图”路由到账号池包装器。它不会删除其他 Agent 指令。
 
 只读校验账号文件与参数：
 
@@ -118,7 +118,20 @@ powershell -NoProfile -ExecutionPolicy Bypass `
   -Quality high
 ```
 
-替换 `codexID.txt` 后，下一次调用会读取新账号，无需重启 Codex。包装器不会回退到 `%USERPROFILE%\.codex\auth.json`。
+增删或替换目录中的 TXT 后，下一次调用或等待中的下一次重扫会读取新池，无需重启 Codex。不同账号可以并行；同一账号即使重复出现在多个文件中也会串行。全部账号繁忙时默认排队 600 秒。自动模式首次失败且未产生输出文件时，会换一个账号重试一次；显式指定账号不会换号。包装器不会回退到 `%USERPROFILE%\.codex\auth.json`。
+
+显式限制到一个文件或数组项：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
+  -Prompt "电影感产品摄影，无文字无水印" `
+  -Out D:\Downloads\gpttoimage-tests\explicit-account.png `
+  -AccountFile D:\CodexTools\codexID\accounts.txt `
+  -AccountIndex 2
+```
+
+`-AccountIndex` 从 1 开始，必须与 `-AccountFile` 同时使用。旧 `-CockpitPath` 仍是 `-AccountFile` 的兼容别名。
 
 参考图最多 8 个。多张本地参考图必须用 PowerShell 数组传入，并位于同一文件系统根目录：
 
@@ -172,7 +185,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveFiles
 ```
 
-`uninstall.ps1` **不会**删除 Cockpit 包装器、`codexID.txt` 或 Cockpit Agent 管理块。`install.ps1` 也**不会**安装或更新 Cockpit 包装器。
+`uninstall.ps1` **不会**删除 Cockpit 包装器、账号池 TXT 或 Cockpit Agent 管理块。`install.ps1` 也**不会**安装或更新 Cockpit 包装器。
 
 ## 文档入口
 
