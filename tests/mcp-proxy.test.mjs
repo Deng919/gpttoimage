@@ -1,19 +1,29 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import {
+  copyFileSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 import {
   isUnsupportedModelResult,
   loadDynamicModelCandidates,
   rewriteToolsList,
 } from '../scripts/chatgpt-bridge-mcp-proxy.mjs';
+
+const testDirectory = path.dirname(fileURLToPath(import.meta.url));
+const proxyPath = path.resolve(testDirectory, '..', 'scripts', 'chatgpt-bridge-mcp-proxy.mjs');
+const fakeCliPath = path.resolve(testDirectory, 'fixtures', 'fake-dynamic-mcp.mjs');
 
 function tempRoot(label) {
   return mkdtempSync(path.join(os.tmpdir(), `gpttoimage-${label}-`));
@@ -33,6 +43,89 @@ function model(slug, priority, extra = {}) {
     priority,
     input_modalities: ['text'],
     ...extra,
+  };
+}
+
+function readCapture(pathname) {
+  if (!existsSync(pathname)) return [];
+  return readFileSync(pathname, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+}
+
+async function startProxy({ models = [model('working-model', 1)], childFlags = [], cliPath = fakeCliPath } = {}) {
+  const root = tempRoot('proxy-process');
+  const catalogPath = writeCatalog(root, 'active-model-catalog.json', models);
+  const capturePath = path.join(root, 'capture.jsonl');
+  const child = spawn(process.execPath, [
+    proxyPath,
+    '--cli',
+    cliPath,
+    ...childFlags.map((flag) => `--child-arg=${flag}`),
+  ], {
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: {
+      ...process.env,
+      GPTTOIMAGE_MODEL_CATALOG: catalogPath,
+      GPTTOIMAGE_FAKE_CAPTURE: capturePath,
+    },
+  });
+  const pending = new Map();
+  const seen = [];
+  let nextId = 1;
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const lines = readline.createInterface({ input: child.stdout });
+  lines.on('line', (line) => {
+    const message = JSON.parse(line);
+    seen.push(message);
+    if (!pending.has(message.id)) return;
+    const request = pending.get(message.id);
+    pending.delete(message.id);
+    clearTimeout(request.timer);
+    request.resolve(message);
+  });
+  child.on('exit', (code) => {
+    for (const request of pending.values()) {
+      clearTimeout(request.timer);
+      request.reject(new Error(`proxy exited with ${code}; stderr=${stderr}`));
+    }
+    pending.clear();
+  });
+
+  function request(method, params = {}, id = nextId++) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`request ${String(id)} timed out; stderr=${stderr}`));
+      }, 3000);
+      pending.set(id, { resolve, reject, timer });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+  }
+
+  return {
+    root,
+    catalogPath,
+    capturePath,
+    child,
+    request,
+    notify(method, params = {}) {
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
+    },
+    calls() {
+      return readCapture(capturePath).filter((item) => item.kind === 'tool');
+    },
+    notifications() {
+      return readCapture(capturePath).filter((item) => item.kind === 'notification');
+    },
+    seen,
+    stderr: () => stderr,
+    async close() {
+      lines.close();
+      child.stdin.end();
+      if (child.exitCode === null) await new Promise((resolve) => child.once('exit', resolve));
+    },
   };
 }
 
@@ -143,4 +236,157 @@ test('tools list rewrite removes stale model default without mutating child resp
   assert.doesNotMatch(rewritten.tools[0].inputSchema.properties.model.description, /gpt-5\.2/i);
   assert.equal(original.tools[0].inputSchema.properties.model.description, 'Defaults to gpt-5.2.');
   assert.deepEqual(rewritten.tools[1], original.tools[1]);
+});
+
+test('automatic chat retries only unsupported candidates and preserves arguments', async (t) => {
+  const client = await startProxy({
+    models: [model('unsupported-first', 1), model('working-second', 2)],
+  });
+  t.after(() => client.close());
+  const message = await client.request('tools/call', {
+    name: 'chat',
+    arguments: {
+      prompt: 'hello',
+      system: 'brief',
+      attachments: ['note.md'],
+      future: 7,
+    },
+  });
+  const payload = JSON.parse(message.result.content[0].text);
+  assert.equal(payload.model, 'working-second');
+  assert.deepEqual(payload.args, {
+    prompt: 'hello',
+    system: 'brief',
+    attachments: ['note.md'],
+    future: 7,
+    model: 'working-second',
+  });
+  assert.deepEqual(client.calls().map((call) => call.args.model), ['unsupported-first', 'working-second']);
+});
+
+test('explicit model is forwarded exactly and never retried', async (t) => {
+  const client = await startProxy({ models: [model('working-auto', 1)] });
+  t.after(() => client.close());
+  const message = await client.request('tools/call', {
+    name: 'chat',
+    arguments: { prompt: 'hello', model: 'unsupported-explicit' },
+  });
+  assert.equal(message.result.isError, true);
+  assert.match(message.result.content[0].text, /unsupported-explicit/);
+  assert.deepEqual(client.calls().map((call) => call.args.model), ['unsupported-explicit']);
+});
+
+test('ordinary automatic chat errors do not retry', async (t) => {
+  const client = await startProxy({ models: [model('auth-error', 1), model('working-second', 2)] });
+  t.after(() => client.close());
+  const message = await client.request('tools/call', {
+    name: 'chat',
+    arguments: { prompt: 'hello' },
+  });
+  assert.equal(message.result.isError, true);
+  assert.match(message.result.content[0].text, /AUTH_MISSING/);
+  assert.deepEqual(client.calls().map((call) => call.args.model), ['auth-error']);
+});
+
+test('all unsupported automatic candidates produce one safe exhausted result', async (t) => {
+  const client = await startProxy({
+    models: [model('unsupported-first', 1), model('unsupported-second', 2)],
+  });
+  t.after(() => client.close());
+  const message = await client.request('tools/call', {
+    name: 'chat',
+    arguments: { prompt: 'hello' },
+  });
+  assert.equal(message.result.isError, true);
+  assert.equal(message.result.content[0].text, 'No dynamically selected chat model was accepted (2 candidate(s) were rejected as unsupported).');
+  assert.deepEqual(client.calls().map((call) => call.args.model), ['unsupported-first', 'unsupported-second']);
+});
+
+test('explicit model bypasses a broken automatic model catalog', async (t) => {
+  const client = await startProxy();
+  t.after(() => client.close());
+  writeFileSync(client.catalogPath, '{broken-json', 'utf8');
+  const message = await client.request('tools/call', {
+    name: 'chat',
+    arguments: { prompt: 'hello', model: 'explicit-working' },
+  });
+  assert.equal(JSON.parse(message.result.content[0].text).model, 'explicit-working');
+  assert.deepEqual(client.calls().map((call) => call.args.model), ['explicit-working']);
+});
+
+test('catalog is re-read before every automatic chat call', async (t) => {
+  const client = await startProxy({ models: [model('first-model', 1)] });
+  t.after(() => client.close());
+  const first = await client.request('tools/call', { name: 'chat', arguments: { prompt: 'first' } });
+  writeFileSync(client.catalogPath, JSON.stringify({ models: [model('second-model', 1)] }), 'utf8');
+  const second = await client.request('tools/call', { name: 'chat', arguments: { prompt: 'second' } });
+  assert.equal(JSON.parse(first.result.content[0].text).model, 'first-model');
+  assert.equal(JSON.parse(second.result.content[0].text).model, 'second-model');
+});
+
+test('tools list is rewritten while health and image calls pass through', async (t) => {
+  const client = await startProxy();
+  t.after(() => client.close());
+  const listed = await client.request('tools/list');
+  const chat = listed.result.tools.find((tool) => tool.name === 'chat');
+  assert.match(chat.inputSchema.properties.model.description, /dynamically selects/i);
+  assert.match(chat.inputSchema.properties.model.description, /used exactly/i);
+  assert.doesNotMatch(chat.inputSchema.properties.model.description, /gpt-5\.2/i);
+
+  const health = await client.request('tools/call', { name: 'health', arguments: { probe: 1 } });
+  const image = await client.request('tools/call', { name: 'generate_image', arguments: { prompt: 'fox', future: true } });
+  assert.deepEqual(JSON.parse(health.result.content[0].text), { name: 'health', args: { probe: 1 } });
+  assert.deepEqual(JSON.parse(image.result.content[0].text), { name: 'generate_image', args: { prompt: 'fox', future: true } });
+});
+
+test('missing automatic catalog fails safely without calling child chat', async (t) => {
+  const client = await startProxy();
+  t.after(() => client.close());
+  writeFileSync(client.catalogPath, '{broken-json', 'utf8');
+  const message = await client.request('tools/call', { name: 'chat', arguments: { prompt: 'hello' } });
+  assert.equal(message.result.isError, true);
+  assert.match(message.result.content[0].text, /model catalog/i);
+  assert.equal(client.calls().length, 0);
+  assert.doesNotMatch(message.result.content[0].text, /proxy-process|\.json/i);
+});
+
+test('concurrent requests preserve numeric and string client IDs out of order', async (t) => {
+  const client = await startProxy({ models: [model('working-model', 1)] });
+  t.after(() => client.close());
+  const slow = client.request('tools/call', { name: 'chat', arguments: { prompt: 'slow request' } }, 'slow-id');
+  const fast = client.request('tools/call', { name: 'chat', arguments: { prompt: 'fast request' } }, 42);
+  const [slowMessage, fastMessage] = await Promise.all([slow, fast]);
+  assert.equal(slowMessage.id, 'slow-id');
+  assert.equal(fastMessage.id, 42);
+  assert.equal(client.seen[0].id, 42);
+});
+
+test('notifications are forwarded and child diagnostics never enter protocol stdout', async (t) => {
+  const client = await startProxy({ childFlags: ['--stderr'] });
+  t.after(() => client.close());
+  client.notify('notifications/initialized', { ready: true });
+  await client.request('tools/list');
+  assert.deepEqual(client.notifications(), [{ kind: 'notification', method: 'notifications/initialized', params: { ready: true } }]);
+  assert.match(client.stderr(), /fake child diagnostic/);
+  assert.equal(client.seen.every((message) => message.jsonrpc === '2.0'), true);
+});
+
+test('Bridge CLI paths with spaces and non-ASCII characters are supported', async (t) => {
+  const root = tempRoot('含 空格');
+  const directory = path.join(root, '子 目录');
+  mkdirSync(directory, { recursive: true });
+  const copiedCli = path.join(directory, 'fake bridge.mjs');
+  copyFileSync(fakeCliPath, copiedCli);
+  const client = await startProxy({ cliPath: copiedCli });
+  t.after(() => client.close());
+  const message = await client.request('tools/call', { name: 'health', arguments: {} });
+  assert.equal(JSON.parse(message.result.content[0].text).name, 'health');
+});
+
+test('child exit rejects a pending client request with a generic protocol error', async (t) => {
+  const client = await startProxy({ childFlags: ['--exit-on-call'] });
+  t.after(() => client.close());
+  const message = await client.request('tools/call', { name: 'health', arguments: {} });
+  assert.equal(message.error.code, -32000);
+  assert.match(message.error.message, /Bridge MCP process exited unexpectedly/);
 });

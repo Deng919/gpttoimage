@@ -1,10 +1,14 @@
 import {
+  existsSync,
   readFileSync,
   readdirSync,
   statSync,
 } from 'node:fs';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
 
 const MODEL_DESCRIPTION = 'Optional upstream model id. When omitted, gpttoimage dynamically selects a current eligible Codex text model. An explicitly supplied model is used exactly and is never replaced.';
 
@@ -112,4 +116,240 @@ export function rewriteToolsList(result) {
   const model = chat?.inputSchema?.properties?.model;
   if (model) model.description = MODEL_DESCRIPTION;
   return clone;
+}
+
+function parseArguments(argv) {
+  let cli = '';
+  const childArgs = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === '--cli') {
+      cli = argv[index + 1] || '';
+      index += 1;
+    } else if (argument.startsWith('--cli=')) {
+      cli = argument.slice('--cli='.length);
+    } else if (argument.startsWith('--child-arg=')) {
+      childArgs.push(argument.slice('--child-arg='.length));
+    } else {
+      throw new Error(`Unknown proxy argument: ${argument}`);
+    }
+  }
+  if (!cli) throw new Error('Missing required --cli argument.');
+  if (!path.isAbsolute(cli)) throw new Error('Bridge CLI path must be absolute.');
+  if (!existsSync(cli)) throw new Error('Bridge CLI was not found.');
+  return { cli, childArgs };
+}
+
+function withModel(message, model) {
+  const clone = structuredClone(message);
+  clone.params = clone.params && typeof clone.params === 'object' ? clone.params : {};
+  clone.params.arguments = clone.params.arguments && typeof clone.params.arguments === 'object'
+    ? clone.params.arguments
+    : {};
+  clone.params.arguments.model = model;
+  return clone;
+}
+
+function dynamicCatalogError(message) {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: `Dynamic chat model selection failed: ${message}` }],
+  };
+}
+
+function exhaustedModelsError(count) {
+  return {
+    isError: true,
+    content: [{
+      type: 'text',
+      text: `No dynamically selected chat model was accepted (${count} candidate(s) were rejected as unsupported).`,
+    }],
+  };
+}
+
+function protocolProcessError() {
+  return {
+    code: -32000,
+    message: 'Bridge MCP process exited unexpectedly.',
+  };
+}
+
+export function startMcpProxy({
+  cli,
+  childArgs = [],
+  env = process.env,
+  input = process.stdin,
+  output = process.stdout,
+  errorOutput = process.stderr,
+} = {}) {
+  const child = spawn(process.execPath, [cli, ...childArgs, 'mcp'], {
+    windowsHide: true,
+    shell: false,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env,
+  });
+  const pending = new Map();
+  let nextChildId = 1;
+  let shuttingDown = false;
+  let stderrBytes = 0;
+  const stderrLimit = 8192;
+
+  function writeClient(message) {
+    output.write(`${JSON.stringify(message)}\n`);
+  }
+
+  function sendContext(context, request) {
+    const childId = `gpttoimage-${nextChildId++}`;
+    pending.set(childId, context);
+    child.stdin.write(`${JSON.stringify({ ...request, id: childId })}\n`);
+  }
+
+  function retryContext(context) {
+    const candidate = context.candidates[context.candidateIndex];
+    sendContext(context, withModel(context.originalRequest, candidate));
+  }
+
+  function handleClientMessage(message) {
+    if (!message || typeof message !== 'object') {
+      writeClient({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request.' } });
+      return;
+    }
+    if (!Object.hasOwn(message, 'id')) {
+      child.stdin.write(`${JSON.stringify(message)}\n`);
+      return;
+    }
+    if (typeof message.method !== 'string') {
+      child.stdin.write(`${JSON.stringify(message)}\n`);
+      return;
+    }
+
+    const context = {
+      originalId: message.id,
+      method: message.method,
+      originalRequest: structuredClone(message),
+    };
+    const isChat = message.method === 'tools/call' && message.params?.name === 'chat';
+    const argumentsObject = message.params?.arguments;
+    const explicitModel = argumentsObject
+      && typeof argumentsObject === 'object'
+      && Object.hasOwn(argumentsObject, 'model');
+    if (isChat && !explicitModel) {
+      try {
+        context.candidates = loadDynamicModelCandidates(env);
+        context.candidateIndex = 0;
+      } catch (error) {
+        writeClient({
+          jsonrpc: message.jsonrpc || '2.0',
+          id: message.id,
+          result: dynamicCatalogError(error instanceof Error ? error.message : 'Unknown model catalog error.'),
+        });
+        return;
+      }
+      retryContext(context);
+      return;
+    }
+    sendContext(context, message);
+  }
+
+  function handleChildMessage(message) {
+    if (!message || typeof message !== 'object' || !Object.hasOwn(message, 'id')) {
+      if (message && typeof message === 'object') writeClient(message);
+      return;
+    }
+    const context = pending.get(message.id);
+    if (!context) {
+      writeClient(message);
+      return;
+    }
+    pending.delete(message.id);
+
+    if (context.candidates) {
+      const candidate = context.candidates[context.candidateIndex];
+      if (isUnsupportedModelResult(message.result, candidate)) {
+        context.candidateIndex += 1;
+        if (context.candidateIndex < context.candidates.length) {
+          retryContext(context);
+          return;
+        }
+        message.result = exhaustedModelsError(context.candidates.length);
+      }
+    }
+    if (context.method === 'tools/list' && message.result) {
+      message.result = rewriteToolsList(message.result);
+    }
+    writeClient({ ...message, id: context.originalId });
+  }
+
+  const clientLines = readline.createInterface({ input });
+  const childLines = readline.createInterface({ input: child.stdout });
+  clientLines.on('line', (line) => {
+    try {
+      handleClientMessage(JSON.parse(line));
+    } catch {
+      writeClient({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON.' } });
+    }
+  });
+  childLines.on('line', (line) => {
+    try {
+      handleChildMessage(JSON.parse(line));
+    } catch {
+      // Non-protocol child stdout is intentionally ignored.
+    }
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => {
+    const remaining = stderrLimit - stderrBytes;
+    if (remaining <= 0) return;
+    const safeChunk = String(chunk).slice(0, remaining);
+    stderrBytes += Buffer.byteLength(safeChunk, 'utf8');
+    errorOutput.write(safeChunk);
+  });
+
+  clientLines.on('close', () => {
+    shuttingDown = true;
+    child.stdin.end();
+  });
+  child.on('error', () => {
+    for (const context of pending.values()) {
+      writeClient({ jsonrpc: '2.0', id: context.originalId, error: protocolProcessError() });
+    }
+    pending.clear();
+  });
+  child.on('exit', (code) => {
+    childLines.close();
+    if (!shuttingDown) {
+      for (const context of pending.values()) {
+        writeClient({ jsonrpc: '2.0', id: context.originalId, error: protocolProcessError() });
+      }
+      pending.clear();
+      clientLines.close();
+      input.pause?.();
+    }
+    process.exitCode = shuttingDown ? (code ?? 0) : (code || 1);
+  });
+
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.once(signal, () => {
+      shuttingDown = true;
+      child.kill(signal);
+    });
+  }
+  return child;
+}
+
+function main() {
+  try {
+    const options = parseArguments(process.argv.slice(2));
+    startMcpProxy({
+      cli: options.cli,
+      childArgs: options.childArgs,
+    });
+  } catch (error) {
+    process.stderr.write(`gpttoimage MCP proxy: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  main();
 }
