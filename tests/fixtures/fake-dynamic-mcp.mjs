@@ -15,6 +15,7 @@ function reply(id, result, delay = 0) {
 }
 
 if (flags.has('--stderr')) process.stderr.write('fake child diagnostic\n');
+if (flags.has('--unicode-stderr')) process.stderr.write('界'.repeat(5000));
 
 const tools = [
   {

@@ -371,6 +371,13 @@ test('notifications are forwarded and child diagnostics never enter protocol std
   assert.equal(client.seen.every((message) => message.jsonrpc === '2.0'), true);
 });
 
+test('multibyte child diagnostics are bounded to 8192 UTF-8 bytes', async (t) => {
+  const client = await startProxy({ childFlags: ['--unicode-stderr'] });
+  t.after(() => client.close());
+  await client.request('tools/list');
+  assert.ok(Buffer.byteLength(client.stderr(), 'utf8') <= 8192);
+});
+
 test('Bridge CLI paths with spaces and non-ASCII characters are supported', async (t) => {
   const root = tempRoot('含 空格');
   const directory = path.join(root, '子 目录');

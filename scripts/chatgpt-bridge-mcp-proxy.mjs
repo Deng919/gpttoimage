@@ -300,9 +300,16 @@ export function startMcpProxy({
   child.stderr.on('data', (chunk) => {
     const remaining = stderrLimit - stderrBytes;
     if (remaining <= 0) return;
-    const safeChunk = String(chunk).slice(0, remaining);
-    stderrBytes += Buffer.byteLength(safeChunk, 'utf8');
-    errorOutput.write(safeChunk);
+    let safeChunk = '';
+    let safeBytes = 0;
+    for (const character of String(chunk)) {
+      const characterBytes = Buffer.byteLength(character, 'utf8');
+      if (safeBytes + characterBytes > remaining) break;
+      safeChunk += character;
+      safeBytes += characterBytes;
+    }
+    stderrBytes += safeBytes;
+    if (safeChunk) errorOutput.write(safeChunk);
   });
 
   clientLines.on('close', () => {
