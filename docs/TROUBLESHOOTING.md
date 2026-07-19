@@ -20,7 +20,7 @@
 powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
 ```
 
-`verify.ps1` 只读检查 Node.js、指定安装目录的固定版本清单、Bridge CLI、Codex MCP 管理块、上游 `doctor` 和 MCP 工具列表。它**不会修改或修复配置**，也**不会检查 Cockpit 包装器**。
+`verify.ps1` 只读检查 Node.js、指定安装目录的固定版本清单、动态代理、Bridge CLI、Codex MCP 管理块、上游 `doctor` 和经代理的 MCP 工具列表。它**不会修改或修复配置**，也**不会检查 Cockpit 包装器**。
 
 它默认检查：
 
@@ -42,9 +42,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1 `
 1. 用实际 MCP 安装目录运行 `verify.ps1`，确认列出 `chat`、`generate_image` 和 `health`。
 2. 完全退出所有 Codex 窗口后重新启动。只新建对话不保证重载 MCP。
 3. 检查 `%USERPROFILE%\.codex\config.toml` 中是否只有一个 gpttoimage MCP 管理块。
-4. 确认块内 `command` 指向存在的 `node.exe`，`args` 第一个值指向存在的 `dist\cli.js`。
+4. 确认块内 `command` 指向存在的 `node.exe`，`args` 第一个值指向安装目录的 `gpttoimage-mcp-proxy.mjs`，`--cli` 后的值指向存在的 `dist\cli.js`。
 
 安装器遇到无管理标记的 `[mcp_servers.chatgpt_bridge]` 会停止，避免覆盖用户自建服务。确认归属后再重命名或手工处理旧节。
+
+### `chat` 报模型不支持
+
+先确认调用没有显式传入旧模型。正常调用应省略 `model`，由代理读取当前 Codex 模型目录；用户明确指定模型时代理按设计不会替换它。
+
+若省略模型仍失败：
+
+1. 用实际安装目录运行 `verify.ps1`，确认代理、配置和 MCP 握手通过。
+2. 完全退出并重启 Codex，确保当前 MCP 进程已使用新代理；只新建对话不够。
+3. 确认 `%USERPROFILE%\.codex` 中存在有效的 `*-model-catalog.json`，但不要把目录内容或认证文件粘贴到聊天或 Issue。
+4. 不要让 Agent 自行轮询模型。代理只会对精确的“不支持 ChatGPT Codex 账号”错误尝试目录中的下一个候选；认证、额度、限流、附件或普通错误会直接返回。
+
+如需严格测试某个模型，可显式传入；失败即代表该显式请求失败，不会触发动态回退。
 
 ### OAuth 文件不存在或过期
 

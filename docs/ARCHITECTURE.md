@@ -16,7 +16,8 @@ flowchart LR
     U["用户 / Codex"]
 
     subgraph A["路线 A：Codex MCP"]
-        MT["chatgpt_bridge 工具"] --> MC["Bridge CLI: mcp"]
+        MT["chatgpt_bridge 工具"] --> MP["动态 MCP 代理"]
+        MP --> MC["Bridge CLI: mcp"]
         MA[".codex/auth.json"] --> MC
         MC --> UP1["ChatGPT 上游"]
     end
@@ -53,7 +54,8 @@ flowchart LR
 | --- | --- | --- |
 | 安装器 | 仓库根目录 `install.ps1` | 安装固定 Bridge、管理 Codex MCP 配置并做首次握手 |
 | Bridge 运行目录 | `%LOCALAPPDATA%\gpttoimage\chatgpt-bridge` | `install.ps1` 的默认安装目标 |
-| MCP 配置 | `%USERPROFILE%\.codex\config.toml` | 定义 `chatgpt_bridge` 的 Node、CLI 和超时 |
+| 动态代理 | 安装目录下 `gpttoimage-mcp-proxy.mjs` | 转发 MCP；仅为省略模型的 `chat` 动态选择并做窄条件重试 |
+| MCP 配置 | `%USERPROFILE%\.codex\config.toml` | 定义 `chatgpt_bridge` 的 Node、代理、Bridge CLI 和超时 |
 | MCP 认证 | `%USERPROFILE%\.codex\auth.json` | 由 Bridge 读取和刷新；本项目不复制其内容 |
 | 验证器 | 仓库根目录 `verify.ps1` | 只读核对指定安装目录、管理块、doctor 和 MCP 工具握手 |
 | 卸载器 | 仓库根目录 `uninstall.ps1` | 只处理 MCP 管理块和所指定的 MCP 安装目录 |
@@ -66,9 +68,13 @@ MCP 提供：
 
 ### 生命周期
 
-`install.ps1` 写入或更新 MCP 配置后，Codex 需要完全重启才能重新加载服务。仅新建对话不保证重载 MCP。
+省略 `chatgpt_bridge.chat` 的 `model` 时，代理在每次调用时重新读取 `CODEX_HOME`（默认 `%USERPROFILE%\.codex`）中最新的有效 `*-model-catalog.json`，筛选当前可见、API 可用的文本模型并按数值优先级尝试。只有上游明确表示候选模型不支持 ChatGPT Codex 账号时才换下一个；其他错误立即返回。明确传入 `model` 时严格透传，绝不替换或重试。
 
-`verify.ps1` 没有修复逻辑。它默认验证 `%LOCALAPPDATA%\gpttoimage\chatgpt-bridge`；如果 MCP 指向其他 Bridge 目录，必须显式传入同一个 `-InstallDir` 和必要的 `-NodePath`。
+`generate_image`、`health`、其他请求和通知都不参与模型选择。代理不会改变 MCP/Cockpit 的路由边界，也不直接读取或保存认证内容。
+
+`install.ps1` 写入或更新 MCP 配置后，Codex 需要完全重启才能重新加载代理。仅新建对话不保证重载 MCP。模型目录本身在每次 `chat` 时重读，部署生效后无需为模型目录更新重启 Codex。
+
+`verify.ps1` 没有修复逻辑。它默认验证 `%LOCALAPPDATA%\gpttoimage\chatgpt-bridge` 的代理文件、Bridge、管理块和经代理的 MCP 握手；如果 MCP 指向其他 Bridge 目录，必须显式传入同一个 `-InstallDir` 和必要的 `-NodePath`。
 
 ## 路线 B：Cockpit 账号池包装器
 

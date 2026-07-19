@@ -41,6 +41,8 @@ function New-CockpitAgentBlock {
         '- Different accounts may run concurrently. The same account remains serialized even if it appears in more than one file.'
         '- Routing precedence: for image generation with the local ChatGPT subscription, current Cockpit account, or a user-specified account, use this wrapper instead of `chatgpt_bridge.generate_image`.'
         '- Keep `chatgpt_bridge.chat` and `chatgpt_bridge.health` for explicit MCP chat/health requests. If the user explicitly requests MCP image generation, follow that request.'
+        '- For `chatgpt_bridge.chat`, normally omit `model`; the installed MCP proxy dynamically selects a current eligible Codex text model for every call.'
+        '- If the user explicitly supplies `model`, pass it exactly. The proxy will not replace it, and the agent must not add its own model fallback loop.'
         '- For image generation through the local ChatGPT subscription, call the wrapper with `powershell -NoProfile -ExecutionPolicy Bypass -File <wrapper> -Prompt <text> -Out <absolute PNG>`, plus optional `-Size` and `-Quality`.'
         '- `-Reference` accepts a PowerShell array of up to eight values. All local reference paths must be on the same filesystem root. For multiple references, use `powershell -NoProfile -ExecutionPolicy Bypass -Command "& ''<wrapper>'' ... -Reference @(''a.png'',''b.png'')"`.'
         '- The wrapper re-reads the Cockpit file for every call. Replacing that file changes the account used by the next image generation without restarting Codex.'

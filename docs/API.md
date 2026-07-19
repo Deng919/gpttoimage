@@ -134,7 +134,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command `
 
 ## 接口 B：Codex MCP
 
-本项目固定安装 `chatgpt-bridge@0.3.0`。MCP 服务名为 `chatgpt_bridge`，认证源是 `%USERPROFILE%\.codex\auth.json`。安装或修改配置后必须完全重启 Codex。
+本项目固定安装 `chatgpt-bridge@0.3.0`，并在 Codex 与 Bridge 之间安装动态 MCP 代理。MCP 服务名为 `chatgpt_bridge`，认证源是 `%USERPROFILE%\.codex\auth.json`。安装或修改配置后必须完全重启 Codex。
 
 ### `chatgpt_bridge.generate_image`
 
@@ -188,20 +188,23 @@ Codex 指令：
 | --- | --- | --- | --- | --- |
 | `prompt` | string | 是 | 非空 | 用户消息。 |
 | `system` | string | 否 | 无 | 可选系统或开发者指令。 |
-| `model` | string | 否 | `gpt-5.2` | 是否可用取决于账号和上游。 |
+| `model` | string | 否 | 动态选择 | 省略时由代理从当前 Codex 模型目录选择；明确传入时严格使用该值。 |
 | `attachments` | string[] | 否 | 每个 25 MiB，合计 100 MiB | 本地路径或 URL；支持图片和文本文件。 |
 
 ```json
 {
   "prompt": "比较两张界面截图，列出最明显的五处视觉差异。",
   "system": "回答简洁，按严重程度排序。",
-  "model": "gpt-5.2",
   "attachments": [
     "D:\\Screenshots\\before.png",
     "D:\\Screenshots\\after.png"
   ]
 }
 ```
+
+通常应省略 `model`。代理每次调用都会重新读取当前 Codex 模型目录，按可见、API 可用、文本能力和优先级筛选候选；只有上游明确返回“该模型不支持 ChatGPT Codex 账号”时，才尝试下一个候选。认证、额度、限流、附件、超时和普通上游错误不会触发换模型。
+
+如果用户明确给出 `model`，调用方必须原样传递。代理不会替换或重试显式模型，Agent 也不应在工具外再实现一层模型回退。目录缺失、损坏或没有合格模型时，省略模型的调用会安全失败，不会退回 Bridge 内置的旧默认值。
 
 工具不会自动把答复保存为文件。需要文件时，应另行让 Codex 把返回文字写入明确路径。
 
@@ -241,6 +244,12 @@ Codex 指令：
 
 ```text
 本机已配置 chatgpt_bridge MCP。只调用 chatgpt_bridge.health；若 ok=true，再调用 chatgpt_bridge.generate_image。prompt="一只橙猫坐在未来感图书馆中，柔和电影光，无文字无水印"，size="1024x1024"，quality="high"，out="D:\Images\orange-cat.png"。不要执行 Cockpit 包装器或改用其他生图服务，最后返回绝对路径。
+```
+
+### MCP 对话（动态模型）
+
+```text
+只调用 chatgpt_bridge.chat，不要执行 Cockpit 包装器。省略 model，让已安装代理从当前 Codex 模型目录动态选择；不要自行添加模型回退循环。prompt="用三点概括这份说明"。
 ```
 
 若 MCP 工具不可见，运行仓库根目录的 `verify.ps1` 并完全重启 Codex。若 Cockpit 包装器报错，先运行同一包装器的 `-DryRun`；不要用 `verify.ps1` 代替 Cockpit 检查。

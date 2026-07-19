@@ -21,6 +21,7 @@
 - 用户明确指定路线时，以用户选择为准。
 - Cockpit 路线只能执行公开的“一次换号重试”契约；最终失败时不得继续改用 MCP、更多账号或其他生图服务。
 - MCP 路线失败时，也不得静默改用 Cockpit。
+- 调用 `chatgpt_bridge.chat` 时通常不要传 `model`；本项目代理会在每次调用时从当前 Codex 模型目录动态选择。用户明确指定模型时必须原样传递，不能自行换模型重试。
 - `verify.ps1` **只读验证 MCP**；它不修复配置，也不检查 Cockpit 包装器。
 - Cockpit 的 `-DryRun` **只校验参数与账号文件**；它不调用上游，不是端到端连通性测试。
 
@@ -56,7 +57,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 %LOCALAPPDATA%\gpttoimage\chatgpt-bridge
 ```
 
-它会检查环境、安装固定版本、备份 `%USERPROFILE%\.codex\config.toml`、写入 `chatgpt_bridge` MCP 管理块，并执行 `doctor` 与真实 MCP 握手。
+它会检查环境、安装固定版本、复制本项目的动态 MCP 代理、备份 `%USERPROFILE%\.codex\config.toml`、写入 `chatgpt_bridge` MCP 管理块，并执行 `doctor` 与经代理的真实 MCP 握手。代理只为省略 `model` 的 `chat` 动态选型；`generate_image`、`health` 和显式模型调用保持原路透传。
 
 只预览目标、不写文件：
 

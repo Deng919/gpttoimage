@@ -95,8 +95,10 @@ D:\CodexTools\gpttoimage-session\generate-current-account.ps1
 ### MCP 图片分析对话
 
 ```text
-只调用 chatgpt_bridge.chat，不要执行 Cockpit 包装器。prompt="分析这张产品图的构图、光线和材质表现，并给出五条可直接用于重新生图的改进建议"，attachments 使用 D:\Images\product.png，回答使用中文。
+只调用 chatgpt_bridge.chat，不要执行 Cockpit 包装器。省略 model，让已安装代理从当前 Codex 模型目录动态选择；不要自行添加模型回退循环。prompt="分析这张产品图的构图、光线和材质表现，并给出五条可直接用于重新生图的改进建议"，attachments 使用 D:\Images\product.png，回答使用中文。
 ```
+
+如果用户明确指定 `model`，必须把该值原样传给 `chatgpt_bridge.chat`；失败时不要擅自换成其他模型。
 
 ## 透明背景说明
 

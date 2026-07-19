@@ -1624,6 +1624,9 @@ if (Get-Module -Name CockpitImage) {
             Assert-True $firstContent.Contains('multiple accounts per file') 'Agent block must allow multiple accounts per supported file'
             Assert-True $firstContent.Contains('Different accounts may run concurrently') 'Agent block must explain distinct-account concurrency'
             Assert-True $firstContent.Contains('The same account remains serialized') 'Agent block must explain same-account serialization'
+            Assert-True $firstContent.Contains('omit `model`') 'Agent block must allow dynamic chat selection'
+            Assert-True $firstContent.Contains('explicitly supplies `model`') 'Agent block must preserve explicit chat models'
+            Assert-True $firstContent.Contains('must not add its own model fallback loop') 'Agent block must prevent duplicate retries'
             Assert-Equal 1 $backups.Count 'first changed install must create one Agent backup'
             Assert-Equal $original ([IO.File]::ReadAllText($backups[0].FullName, [Text.Encoding]::UTF8)) 'Agent backup bytes must preserve original text'
 
