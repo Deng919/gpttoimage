@@ -995,6 +995,7 @@ Export-ModuleMember -Function @(
     'ConvertFrom-CockpitJwt'
     'Get-CockpitJwtAccountId'
     'Assert-CockpitAccount'
+    'Assert-CockpitImageArguments'
     'New-CockpitBridgeAuthFile'
     'Remove-CockpitBridgeAuthFile'
     'Remove-CockpitRuntimeAuthFiles'

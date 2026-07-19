@@ -233,6 +233,262 @@ if (Get-Module -Name CockpitPool) {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
     }
+
+    Invoke-Test 'Pool runs different accounts concurrently across processes' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-parallel-' + [guid]::NewGuid())
+        $jobs = @()
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            Write-TestJson -Path (Join-Path $accounts 'pool.txt') -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_parallel_one' -AccessAccountId 'acct_parallel_one'),
+                (New-FakeCockpitAccount -AccountId 'acct_parallel_two' -AccessAccountId 'acct_parallel_two')
+            )
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $captureDir = Join-Path $root 'captures'
+            $jobScript = {
+                param($PoolModule, $Accounts, $Runtime, $Node, $Bridge, $Out, $CaptureDir)
+                $env:FAKE_BRIDGE_MODE = 'success'
+                $env:FAKE_BRIDGE_DELAY_MS = '900'
+                $env:FAKE_BRIDGE_CAPTURE_DIR = $CaptureDir
+                Import-Module $PoolModule -Force -ErrorAction Stop
+                Invoke-CockpitPoolImage -Prompt 'parallel pool' -Out $Out -Quality low -AccountDirectory $Accounts -QueueTimeoutSeconds 5 -RuntimeRoot $Runtime -NodePath $Node -BridgeCliPath $Bridge
+            }
+            $jobs += Start-Job -ScriptBlock $jobScript -ArgumentList $poolModulePath,$accounts,(Join-Path $root 'runtime'),$node,$bridge,(Join-Path $root 'one.png'),$captureDir
+            $jobs += Start-Job -ScriptBlock $jobScript -ArgumentList $poolModulePath,$accounts,(Join-Path $root 'runtime'),$node,$bridge,(Join-Path $root 'two.png'),$captureDir
+
+            $completed = Wait-Job -Job $jobs -Timeout 30
+            Assert-Equal 2 @($completed).Count 'both pool calls must finish'
+            foreach ($job in $jobs) {
+                [void](Receive-Job -Job $job -ErrorAction Stop)
+                Assert-Equal 'Completed' $job.State 'parallel pool job must complete successfully'
+            }
+            $captures = @(Get-ChildItem -LiteralPath $captureDir -Filter '*.json' -File | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json })
+            Assert-Equal 2 $captures.Count 'two Bridge attempts must be captured'
+            Assert-Equal 2 @($captures.test_account_id | Select-Object -Unique).Count 'parallel calls must use different accounts'
+            $overlap = ([long]$captures[0].started -lt [long]$captures[1].ended) -and ([long]$captures[1].started -lt [long]$captures[0].ended)
+            Assert-True $overlap 'different account Bridge windows must overlap'
+        }
+        finally {
+            foreach ($job in $jobs) {
+                if ($job.State -eq 'Running') { Stop-Job -Job $job -ErrorAction SilentlyContinue }
+                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Pool serializes one duplicated account across source files' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-duplicate-lock-' + [guid]::NewGuid())
+        $jobs = @()
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            Write-TestJson -Path (Join-Path $accounts 'a.txt') -Value @((New-FakeCockpitAccount -AccountId 'acct_duplicate_lock' -AccessAccountId 'acct_duplicate_lock'))
+            Write-TestJson -Path (Join-Path $accounts 'b.txt') -Value @((New-FakeCockpitAccount -AccountId 'acct_duplicate_lock' -AccessAccountId 'acct_duplicate_lock'))
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $captureDir = Join-Path $root 'captures'
+            $jobScript = {
+                param($PoolModule, $Accounts, $Runtime, $Node, $Bridge, $Out, $CaptureDir)
+                $env:FAKE_BRIDGE_MODE = 'success'
+                $env:FAKE_BRIDGE_DELAY_MS = '700'
+                $env:FAKE_BRIDGE_CAPTURE_DIR = $CaptureDir
+                Import-Module $PoolModule -Force -ErrorAction Stop
+                Invoke-CockpitPoolImage -Prompt 'duplicate lock' -Out $Out -Quality low -AccountDirectory $Accounts -QueueTimeoutSeconds 5 -RuntimeRoot $Runtime -NodePath $Node -BridgeCliPath $Bridge
+            }
+            $jobs += Start-Job -ScriptBlock $jobScript -ArgumentList $poolModulePath,$accounts,(Join-Path $root 'runtime'),$node,$bridge,(Join-Path $root 'one.png'),$captureDir
+            $jobs += Start-Job -ScriptBlock $jobScript -ArgumentList $poolModulePath,$accounts,(Join-Path $root 'runtime'),$node,$bridge,(Join-Path $root 'two.png'),$captureDir
+            $completed = Wait-Job -Job $jobs -Timeout 30
+            Assert-Equal 2 @($completed).Count 'both duplicate-account calls must finish'
+            foreach ($job in $jobs) { [void](Receive-Job -Job $job -ErrorAction Stop) }
+            $captures = @(Get-ChildItem -LiteralPath $captureDir -Filter '*.json' -File | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json })
+            Assert-Equal 2 $captures.Count 'two serialized attempts must be captured'
+            $nonOverlapping = ([long]$captures[0].ended -le [long]$captures[1].started) -or ([long]$captures[1].ended -le [long]$captures[0].started)
+            Assert-True $nonOverlapping 'duplicate account Bridge windows must not overlap'
+        }
+        finally {
+            foreach ($job in $jobs) {
+                if ($job.State -eq 'Running') { Stop-Job -Job $job -ErrorAction SilentlyContinue }
+                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Pool waiting request rescans and uses a newly added account' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-rescan-' + [guid]::NewGuid())
+        $job = $null
+        $heldMutex = $null
+        $lockTaken = $false
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            Write-TestJson -Path (Join-Path $accounts 'first.txt') -Value @((New-FakeCockpitAccount -AccountId 'acct_rescan_busy' -AccessAccountId 'acct_rescan_busy'))
+            $poolModule = Get-Module CockpitPool
+            $snapshot = & $poolModule { param($Directory) Get-CockpitPoolSnapshot -AccountDirectory $Directory } $accounts
+            $mutexName = & $poolModule { param($Key) Get-CockpitPoolAccountMutexName -AccountKey $Key } $snapshot.Candidates[0].AccountKey
+            $heldMutex = New-Object Threading.Mutex($false, $mutexName)
+            $lockTaken = $heldMutex.WaitOne(0)
+            Assert-True $lockTaken 'test must hold the first account lock'
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $captureDir = Join-Path $root 'captures'
+            $jobScript = {
+                param($PoolModule, $Accounts, $Runtime, $Node, $Bridge, $Out, $CaptureDir)
+                $env:FAKE_BRIDGE_MODE = 'success'
+                $env:FAKE_BRIDGE_CAPTURE_DIR = $CaptureDir
+                Import-Module $PoolModule -Force -ErrorAction Stop
+                Invoke-CockpitPoolImage -Prompt 'rescan' -Out $Out -Quality low -AccountDirectory $Accounts -QueueTimeoutSeconds 5 -RuntimeRoot $Runtime -NodePath $Node -BridgeCliPath $Bridge
+            }
+            $job = Start-Job -ScriptBlock $jobScript -ArgumentList $poolModulePath,$accounts,(Join-Path $root 'runtime'),$node,$bridge,(Join-Path $root 'rescan.png'),$captureDir
+            Start-Sleep -Milliseconds 600
+            Write-TestJson -Path (Join-Path $accounts 'new.txt') -Value @((New-FakeCockpitAccount -AccountId 'acct_rescan_new' -AccessAccountId 'acct_rescan_new'))
+            $completed = Wait-Job -Job $job -Timeout 15
+            Assert-True ($null -ne $completed) 'waiting request must finish after new account appears'
+            [void](Receive-Job -Job $job -ErrorAction Stop)
+            $capture = Get-ChildItem -LiteralPath $captureDir -Filter '*.json' -File | Select-Object -First 1 | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json }
+            Assert-Equal 'acct_rescan_new' $capture.test_account_id 'waiting request must use the newly discovered free account'
+        }
+        finally {
+            if ($job) {
+                if ($job.State -eq 'Running') { Stop-Job -Job $job -ErrorAction SilentlyContinue }
+                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            }
+            if ($lockTaken) { $heldMutex.ReleaseMutex() }
+            if ($heldMutex) { $heldMutex.Dispose() }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Pool queue timeout is bounded and identity-free' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-timeout-' + [guid]::NewGuid())
+        $holderJob = $null
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            Write-TestJson -Path (Join-Path $accounts 'busy.txt') -Value @((New-FakeCockpitAccount -AccountId 'acct_timeout_private' -AccessAccountId 'acct_timeout_private'))
+            $poolModule = Get-Module CockpitPool
+            $snapshot = & $poolModule { param($Directory) Get-CockpitPoolSnapshot -AccountDirectory $Directory } $accounts
+            $mutexName = & $poolModule { param($Key) Get-CockpitPoolAccountMutexName -AccountKey $Key } $snapshot.Candidates[0].AccountKey
+            $readyPath = Join-Path $root 'holder-ready.txt'
+            $holderJob = Start-Job -ScriptBlock {
+                param($Name, $ReadyPath)
+                $mutex = New-Object Threading.Mutex($false, $Name)
+                $taken = $false
+                try {
+                    $taken = $mutex.WaitOne(0)
+                    if (-not $taken) { throw 'holder could not acquire test mutex' }
+                    [IO.File]::WriteAllText($ReadyPath, 'ready')
+                    Start-Sleep -Seconds 5
+                }
+                finally {
+                    if ($taken) { $mutex.ReleaseMutex() }
+                    $mutex.Dispose()
+                }
+            } -ArgumentList $mutexName,$readyPath
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path -LiteralPath $readyPath) -and $wait.Elapsed.TotalSeconds -lt 5) {
+                Start-Sleep -Milliseconds 50
+            }
+            Assert-True (Test-Path -LiteralPath $readyPath -PathType Leaf) 'separate process must hold the account mutex'
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $started = [Diagnostics.Stopwatch]::StartNew()
+            $message = $null
+            try {
+                Invoke-CockpitPoolImage -Prompt 'timeout' -Out (Join-Path $root 'timeout.png') -Quality low -AccountDirectory $accounts -QueueTimeoutSeconds 1 -RuntimeRoot (Join-Path $root 'runtime') -NodePath $node -BridgeCliPath $bridge
+            }
+            catch { $message = $_.Exception.Message }
+            $started.Stop()
+            Assert-True ($message -like '*account pool is busy*') 'timeout must report a generic pool-busy error'
+            Assert-True (-not $message.Contains('acct_timeout_private')) 'timeout must not contain account identity'
+            Assert-True ($started.Elapsed.TotalSeconds -lt 3) 'one-second queue timeout must remain bounded'
+        }
+        finally {
+            if ($holderJob) {
+                if ($holderJob.State -eq 'Running') { Stop-Job -Job $holderJob -ErrorAction SilentlyContinue }
+                Remove-Job -Job $holderJob -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Pool retries one different account after an eligible first failure' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-retry-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        $previousMarker = $env:FAKE_BRIDGE_FAIL_ONCE_MARKER
+        $previousCaptureDir = $env:FAKE_BRIDGE_CAPTURE_DIR
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            Write-TestJson -Path (Join-Path $accounts 'pool.txt') -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_retry_one' -AccessAccountId 'acct_retry_one'),
+                (New-FakeCockpitAccount -AccountId 'acct_retry_two' -AccessAccountId 'acct_retry_two')
+            )
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $captureDir = Join-Path $root 'captures'
+            $env:FAKE_BRIDGE_MODE = 'fail-once'
+            $env:FAKE_BRIDGE_FAIL_ONCE_MARKER = Join-Path $root 'failed-once.marker'
+            $env:FAKE_BRIDGE_CAPTURE_DIR = $captureDir
+
+            $result = Invoke-CockpitPoolImage -Prompt 'retry' -Out (Join-Path $root 'retry.png') -Quality low -AccountDirectory $accounts -QueueTimeoutSeconds 5 -RuntimeRoot (Join-Path $root 'runtime') -NodePath $node -BridgeCliPath $bridge
+            $captures = @(Get-ChildItem -LiteralPath $captureDir -Filter '*.json' -File | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json })
+            Assert-Equal 2 $result.attempts 'eligible failure must use two attempts'
+            Assert-True ([bool]$result.retry_used) 'eligible failure must report retry use'
+            Assert-Equal 2 $captures.Count 'retry must invoke Bridge twice'
+            Assert-Equal 2 @($captures.test_account_id | Select-Object -Unique).Count 'retry must use a different account'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            $env:FAKE_BRIDGE_FAIL_ONCE_MARKER = $previousMarker
+            $env:FAKE_BRIDGE_CAPTURE_DIR = $previousCaptureDir
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Pool does not retry after output creation or exact account selection' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-no-retry-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        $previousCaptureDir = $env:FAKE_BRIDGE_CAPTURE_DIR
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            $accountFile = Join-Path $accounts 'pool.txt'
+            Write-TestJson -Path $accountFile -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_no_retry_one' -AccessAccountId 'acct_no_retry_one'),
+                (New-FakeCockpitAccount -AccountId 'acct_no_retry_two' -AccessAccountId 'acct_no_retry_two')
+            )
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $captureDir = Join-Path $root 'captures-output'
+            $env:FAKE_BRIDGE_MODE = 'fail-with-output'
+            $env:FAKE_BRIDGE_CAPTURE_DIR = $captureDir
+            $out = Join-Path $root 'partial.png'
+            Assert-ThrowsLike { Invoke-CockpitPoolImage -Prompt 'partial' -Out $out -Quality low -AccountDirectory $accounts -QueueTimeoutSeconds 5 -RuntimeRoot (Join-Path $root 'runtime') -NodePath $node -BridgeCliPath $bridge } '*attempt 1*' 'output-producing failure must stop after one attempt'
+            Assert-True (Test-Path -LiteralPath $out -PathType Leaf) 'partial output must be preserved'
+            Assert-Equal 1 @(Get-ChildItem -LiteralPath $captureDir -Filter '*.json' -File).Count 'output-producing failure must not retry'
+
+            $exactCapture = Join-Path $root 'captures-exact'
+            $env:FAKE_BRIDGE_MODE = 'fail'
+            $env:FAKE_BRIDGE_CAPTURE_DIR = $exactCapture
+            Assert-ThrowsLike { Invoke-CockpitPoolImage -Prompt 'exact' -Out (Join-Path $root 'exact.png') -Quality low -AccountDirectory $accounts -AccountFile $accountFile -AccountIndex 1 -QueueTimeoutSeconds 5 -RuntimeRoot (Join-Path $root 'runtime') -NodePath $node -BridgeCliPath $bridge } '*attempt 1*' 'exact selection failure must stop after one attempt'
+            Assert-Equal 1 @(Get-ChildItem -LiteralPath $exactCapture -Filter '*.json' -File).Count 'exact selection must not switch accounts'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            $env:FAKE_BRIDGE_CAPTURE_DIR = $previousCaptureDir
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
 }
 
 if (Get-Module -Name CockpitImage) {

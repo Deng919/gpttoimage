@@ -54,9 +54,7 @@ if (mode === 'rotate-fail') {
 }
 
 const ended = Date.now();
-if (process.env.FAKE_BRIDGE_CAPTURE) {
-  fs.mkdirSync(path.dirname(process.env.FAKE_BRIDGE_CAPTURE), { recursive: true });
-  fs.writeFileSync(process.env.FAKE_BRIDGE_CAPTURE, JSON.stringify({
+const capturePayload = {
     prompt,
     size,
     quality,
@@ -66,7 +64,16 @@ if (process.env.FAKE_BRIDGE_CAPTURE) {
     working_directory: process.cwd(),
     started,
     ended,
-  }, null, 2) + '\n', 'utf8');
+};
+if (process.env.FAKE_BRIDGE_CAPTURE) {
+  fs.mkdirSync(path.dirname(process.env.FAKE_BRIDGE_CAPTURE), { recursive: true });
+  fs.writeFileSync(process.env.FAKE_BRIDGE_CAPTURE, JSON.stringify(capturePayload, null, 2) + '\n', 'utf8');
+}
+if (process.env.FAKE_BRIDGE_CAPTURE_DIR) {
+  fs.mkdirSync(process.env.FAKE_BRIDGE_CAPTURE_DIR, { recursive: true });
+  const safeAccount = String(auth.tokens.account_id).replace(/[^A-Za-z0-9_.-]/g, '_');
+  const capturePath = path.join(process.env.FAKE_BRIDGE_CAPTURE_DIR, `${safeAccount}-${started}-${process.pid}.json`);
+  fs.writeFileSync(capturePath, JSON.stringify(capturePayload, null, 2) + '\n', 'utf8');
 }
 
 if (mode === 'rotate-fail') {
@@ -89,6 +96,35 @@ if (mode === 'identity-fail') {
       process.env.FAKE_BRIDGE_EXTRA_SECRET || '',
     ].join(' '),
   }) + '\n');
+  process.exit(1);
+}
+
+if (mode === 'fail') {
+  process.stderr.write(JSON.stringify({ ok: false, error: 'forced pool failure' }) + '\n');
+  process.exit(1);
+}
+
+if (mode === 'fail-once') {
+  const marker = process.env.FAKE_BRIDGE_FAIL_ONCE_MARKER;
+  if (!marker) {
+    process.stderr.write(JSON.stringify({ ok: false, error: 'fail-once marker missing' }) + '\n');
+    process.exit(4);
+  }
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  try {
+    const handle = fs.openSync(marker, 'wx');
+    fs.closeSync(handle);
+    process.stderr.write(JSON.stringify({ ok: false, error: 'forced first pool failure' }) + '\n');
+    process.exit(1);
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+  }
+}
+
+if (mode === 'fail-with-output') {
+  fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
+  fs.writeFileSync(out, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  process.stderr.write(JSON.stringify({ ok: false, error: 'forced failure with output' }) + '\n');
   process.exit(1);
 }
 
