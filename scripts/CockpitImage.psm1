@@ -127,7 +127,7 @@ function Assert-CockpitAccount {
     }
 }
 
-function Read-CockpitAccount {
+function Read-CockpitDocument {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path)
 
@@ -159,6 +159,39 @@ function Read-CockpitAccount {
     }
 
     $document = @($parsed)
+    return [pscustomobject]@{
+        Path = [IO.Path]::GetFullPath($Path)
+        RawBytes = $rawBytes
+        RawHash = Get-CockpitSha256 -Bytes $rawBytes
+        Document = $document
+    }
+}
+
+function Get-CockpitAccountFingerprint {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Account)
+
+    $builder = New-Object Text.StringBuilder
+    foreach ($field in @('id_token', 'access_token', 'refresh_token', 'account_id', 'last_refresh')) {
+        $value = [string]$Account.$field
+        [void]$builder.Append($field.Length.ToString([Globalization.CultureInfo]::InvariantCulture))
+        [void]$builder.Append(':')
+        [void]$builder.Append($field)
+        [void]$builder.Append('=')
+        [void]$builder.Append($value.Length.ToString([Globalization.CultureInfo]::InvariantCulture))
+        [void]$builder.Append(':')
+        [void]$builder.Append($value)
+        [void]$builder.Append(';')
+    }
+    return Get-CockpitSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($builder.ToString()))
+}
+
+function Read-CockpitAccount {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $source = Read-CockpitDocument -Path $Path
+    $document = @($source.Document)
     if ($document.Count -ne 1) {
         throw 'Cockpit account file must contain exactly one account.'
     }
@@ -168,9 +201,9 @@ function Read-CockpitAccount {
 
     $validated = Assert-CockpitAccount -Account $document[0]
     return [pscustomobject]@{
-        Path = [IO.Path]::GetFullPath($Path)
-        RawBytes = $rawBytes
-        RawHash = Get-CockpitSha256 -Bytes $rawBytes
+        Path = $source.Path
+        RawBytes = $source.RawBytes
+        RawHash = $source.RawHash
         Document = $document
         Account = $document[0]
         AccessExpiryUtc = $validated.AccessExpiryUtc

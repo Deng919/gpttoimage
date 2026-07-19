@@ -100,6 +100,69 @@ Invoke-Test 'Cockpit module imports' {
 }
 
 if (Get-Module -Name CockpitImage) {
+    Invoke-Test 'Cockpit document reader preserves empty and multi-account arrays' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-document-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $path = Join-Path $root 'accounts.txt'
+            $imageModule = Get-Module CockpitImage
+
+            Write-TestJson -Path $path -Value @()
+            $empty = & $imageModule { param($DocumentPath) Read-CockpitDocument -Path $DocumentPath } $path
+            Assert-Equal 0 @($empty.Document).Count 'document reader must preserve an empty array'
+
+            Write-TestJson -Path $path -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_document_one' -AccessAccountId 'acct_document_one'),
+                (New-FakeCockpitAccount -AccountId 'acct_document_two' -AccessAccountId 'acct_document_two')
+            )
+            $multiple = & $imageModule { param($DocumentPath) Read-CockpitDocument -Path $DocumentPath } $path
+            Assert-Equal 2 @($multiple.Document).Count 'document reader must preserve multiple entries'
+            Assert-True ($multiple.RawBytes.Length -gt 0) 'document reader must retain raw bytes'
+            Assert-True ($multiple.RawHash -match '^[0-9A-F]{64}$') 'document reader must return a stable uppercase hash'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Cockpit document reader rejects malformed non-array and invalid UTF-8 inputs safely' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-document-invalid-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $path = Join-Path $root 'accounts.txt'
+            $imageModule = Get-Module CockpitImage
+
+            [IO.File]::WriteAllText($path, '{"value":1}', (New-Object Text.UTF8Encoding($false)))
+            Assert-ThrowsLike { & $imageModule { param($DocumentPath) Read-CockpitDocument -Path $DocumentPath } $path } '*top-level array*' 'non-array input must fail safely'
+
+            [IO.File]::WriteAllText($path, '[{"value":1}', (New-Object Text.UTF8Encoding($false)))
+            Assert-ThrowsLike { & $imageModule { param($DocumentPath) Read-CockpitDocument -Path $DocumentPath } $path } '*valid JSON*' 'malformed input must fail safely'
+
+            [IO.File]::WriteAllBytes($path, [byte[]](0x5B, 0xFF, 0x5D))
+            Assert-ThrowsLike { & $imageModule { param($DocumentPath) Read-CockpitDocument -Path $DocumentPath } $path } '*valid UTF-8*' 'invalid UTF-8 must fail safely'
+        }
+        finally {
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Cockpit authentication fingerprint is deterministic and covers all refresh fields' {
+        $imageModule = Get-Module CockpitImage
+        $account = (ConvertTo-Json -InputObject (New-FakeCockpitAccount) -Depth 10) | ConvertFrom-Json
+        $first = & $imageModule { param($Value) Get-CockpitAccountFingerprint -Account $Value } $account
+        $second = & $imageModule { param($Value) Get-CockpitAccountFingerprint -Account $Value } $account
+
+        Assert-Equal $first $second 'same authentication fields must have the same fingerprint'
+        Assert-True ($first -match '^[0-9A-F]{64}$') 'fingerprint must be uppercase SHA-256'
+
+        foreach ($field in @('id_token', 'access_token', 'refresh_token', 'account_id', 'last_refresh')) {
+            $changed = (ConvertTo-Json -InputObject $account -Depth 10) | ConvertFrom-Json
+            $changed.$field = ([string]$changed.$field) + '-changed'
+            $changedFingerprint = & $imageModule { param($Value) Get-CockpitAccountFingerprint -Account $Value } $changed
+            Assert-True ($changedFingerprint -cne $first) "fingerprint must cover $field"
+        }
+    }
+
     Invoke-Test 'Valid one-account Cockpit array is parsed without requiring a fresh id token' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-parse-' + [guid]::NewGuid())
         try {
