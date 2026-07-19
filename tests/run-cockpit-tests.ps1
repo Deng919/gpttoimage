@@ -582,6 +582,48 @@ if (Get-Module -Name CockpitPool) {
         }
     }
 
+    Invoke-Test 'Pool stops after two failed Bridge attempts with safe summaries' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-two-failures-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        $previousCaptureDir = $env:FAKE_BRIDGE_CAPTURE_DIR
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            Write-TestJson -Path (Join-Path $accounts 'pool.txt') -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_failure_one' -AccessAccountId 'acct_failure_one'),
+                (New-FakeCockpitAccount -AccountId 'acct_failure_two' -AccessAccountId 'acct_failure_two')
+            )
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $captureDir = Join-Path $root 'captures'
+            $env:FAKE_BRIDGE_MODE = 'fail'
+            $env:FAKE_BRIDGE_CAPTURE_DIR = $captureDir
+
+            $message = $null
+            try {
+                Invoke-CockpitPoolImage -Prompt 'two failures' -Out (Join-Path $root 'failure.png') -Quality low -AccountDirectory $accounts -QueueTimeoutSeconds 5 -RuntimeRoot (Join-Path $root 'runtime') -NodePath $node -BridgeCliPath $bridge
+            }
+            catch {
+                $message = $_.Exception.Message
+            }
+
+            $captures = @(Get-ChildItem -LiteralPath $captureDir -Filter '*.json' -File | ForEach-Object { [IO.File]::ReadAllText($_.FullName) | ConvertFrom-Json })
+            Assert-True ($message -like '*after 2 attempt(s)*') 'two Bridge failures must report exactly two attempts'
+            Assert-True ($message -like '*attempt 1*attempt 2*') 'two Bridge failures must retain ordered safe summaries'
+            Assert-True (-not $message.Contains('acct_failure_one')) 'two-failure error must not contain the first account identity'
+            Assert-True (-not $message.Contains('acct_failure_two')) 'two-failure error must not contain the second account identity'
+            Assert-True (-not $message.Contains($accounts)) 'two-failure error must not contain account source paths'
+            Assert-Equal 2 $captures.Count 'two Bridge failures must invoke Bridge exactly twice'
+            Assert-Equal 2 @($captures.test_account_id | Select-Object -Unique).Count 'two failed attempts must use different accounts'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            $env:FAKE_BRIDGE_CAPTURE_DIR = $previousCaptureDir
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
     Invoke-Test 'Pool does not retry after output creation or exact account selection' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-no-retry-' + [guid]::NewGuid())
         $previousMode = $env:FAKE_BRIDGE_MODE
