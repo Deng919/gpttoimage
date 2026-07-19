@@ -229,6 +229,9 @@ function Enter-CockpitPoolCandidate {
 
     $exactSelection = $null -ne $AccountIndex
     while ($true) {
+        if ([DateTimeOffset]::UtcNow -ge $Deadline) {
+            throw 'Cockpit account pool is busy; the queue timeout expired.'
+        }
         $snapshot = $null
         try {
             $snapshotParameters = Get-CockpitPoolSnapshotParameters `
@@ -257,6 +260,7 @@ function Enter-CockpitPoolCandidate {
             foreach ($candidate in $orderedCandidates) {
                 $mutex = New-Object Threading.Mutex($false, (Get-CockpitPoolAccountMutexName -AccountKey $candidate.AccountKey))
                 $lockTaken = $false
+                $leaseTransferred = $false
                 try {
                     try {
                         $lockTaken = $mutex.WaitOne(0)
@@ -281,11 +285,10 @@ function Enter-CockpitPoolCandidate {
                     }
                     $freshCandidate = @($fresh.Candidates | Where-Object { $_.AccountKey -ceq $candidate.AccountKey }) | Select-Object -First 1
                     if ($null -eq $freshCandidate) {
-                        $mutex.ReleaseMutex()
-                        $lockTaken = $false
                         continue
                     }
 
+                    $leaseTransferred = $true
                     return [pscustomobject]@{
                         Candidate = $freshCandidate
                         Mutex = $mutex
@@ -293,7 +296,10 @@ function Enter-CockpitPoolCandidate {
                     }
                 }
                 finally {
-                    if (-not $lockTaken) {
+                    if (-not $leaseTransferred) {
+                        if ($lockTaken) {
+                            $mutex.ReleaseMutex()
+                        }
                         $mutex.Dispose()
                     }
                 }

@@ -680,12 +680,10 @@ function Assert-CockpitImageArguments {
     }
 }
 
-function Get-CockpitMutexName {
-    param([Parameter(Mandatory)][string]$CockpitPath)
+function Get-CockpitAccountMutexName {
+    param([Parameter(Mandatory)][ValidatePattern('^[0-9A-Fa-f]{64}$')][string]$AccountKey)
 
-    $normalized = [IO.Path]::GetFullPath($CockpitPath).ToLowerInvariant()
-    $hash = Get-CockpitSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($normalized))
-    return "Local\gpttoimage-cockpit-$hash"
+    return "Local\gpttoimage-account-$($AccountKey.ToUpperInvariant())"
 }
 
 function Test-CockpitPathInsideDirectory {
@@ -938,7 +936,10 @@ function Invoke-CockpitImage {
         }
     }
 
-    $mutex = New-Object Threading.Mutex($false, (Get-CockpitMutexName -CockpitPath $CockpitPath))
+    $initialSource = Read-CockpitAccount -Path $CockpitPath
+    $initialValidated = Assert-CockpitAccount -Account $initialSource.Account
+    $requiredAccountKey = Get-CockpitAccountKey -AccountId $initialValidated.AccessAccountId
+    $mutex = New-Object Threading.Mutex($false, (Get-CockpitAccountMutexName -AccountKey $requiredAccountKey))
     $lockTaken = $false
     try {
         try {
@@ -952,6 +953,10 @@ function Invoke-CockpitImage {
         }
 
         $source = Read-CockpitAccount -Path $CockpitPath
+        $validated = Assert-CockpitAccount -Account $source.Account
+        if ((Get-CockpitAccountKey -AccountId $validated.AccessAccountId) -cne $requiredAccountKey) {
+            throw 'Selected Cockpit account changed while waiting.'
+        }
         if ($DryRun) {
             return [pscustomobject]@{
                 ok = $true
@@ -961,10 +966,9 @@ function Invoke-CockpitImage {
                 source_format = 'cockpit_json_array'
             }
         }
-        $validated = Assert-CockpitAccount -Account $source.Account
         $candidate = [pscustomobject]@{
             Account = $source.Account
-            AccountKey = Get-CockpitAccountKey -AccountId $validated.AccessAccountId
+            AccountKey = $requiredAccountKey
             SourcePath = $source.Path
             SourceIndex = 1
             OriginalFingerprint = Get-CockpitAccountFingerprint -Account $source.Account

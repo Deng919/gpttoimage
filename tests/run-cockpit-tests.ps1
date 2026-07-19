@@ -515,6 +515,38 @@ if (Get-Module -Name CockpitPool) {
         }
     }
 
+    Invoke-Test 'Pool never leases an account after the shared queue deadline' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-expired-deadline-' + [guid]::NewGuid())
+        $lease = $null
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            Write-TestJson -Path (Join-Path $root 'available.txt') -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_expired_deadline' -AccessAccountId 'acct_expired_deadline')
+            )
+            $poolModule = Get-Module CockpitPool
+            $message = $null
+            try {
+                $lease = & $poolModule {
+                    param($Directory, $Deadline)
+                    Enter-CockpitPoolCandidate -AccountDirectory $Directory -Deadline $Deadline
+                } $root ([DateTimeOffset]::UtcNow.AddSeconds(-1))
+            }
+            catch {
+                $message = $_.Exception.Message
+            }
+
+            Assert-True ($message -like '*account pool is busy*') 'an expired shared deadline must fail before leasing an available account'
+            Assert-True (-not $message.Contains('acct_expired_deadline')) 'expired deadline error must not contain account identity'
+        }
+        finally {
+            if ($lease) {
+                $poolModule = Get-Module CockpitPool
+                & $poolModule { param($HeldLease) Exit-CockpitPoolCandidate -Lease $HeldLease } $lease
+            }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
     Invoke-Test 'Pool retries one different account after an eligible first failure' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-retry-' + [guid]::NewGuid())
         $previousMode = $env:FAKE_BRIDGE_MODE
@@ -1330,6 +1362,67 @@ if (Get-Module -Name CockpitImage) {
             $two = [IO.File]::ReadAllText((Join-Path $root 'two.json')) | ConvertFrom-Json
             $nonOverlapping = ([long]$one.ended -le [long]$two.started) -or ([long]$two.ended -le [long]$one.started)
             Assert-True $nonOverlapping 'fake bridge execution windows must not overlap'
+        }
+        finally {
+            foreach ($job in $jobs) {
+                if ($job.State -eq 'Running') { Stop-Job -Job $job -ErrorAction SilentlyContinue }
+                Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Legacy and pool entry points share the same per-account lock' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cross-entry-lock-' + [guid]::NewGuid())
+        $jobs = @()
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            $accountFile = Join-Path $accounts 'shared.txt'
+            Write-TestJson -Path $accountFile -Value @((New-FakeCockpitAccount -AccountId 'acct_cross_entry' -AccessAccountId 'acct_cross_entry'))
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $legacyReady = Join-Path $root 'legacy-ready.txt'
+
+            $legacyScript = {
+                param($ModulePath, $Node, $Bridge, $Cockpit, $Runtime, $Out, $Capture, $Ready)
+                $env:FAKE_BRIDGE_MODE = 'success'
+                $env:FAKE_BRIDGE_DELAY_MS = '1600'
+                $env:FAKE_BRIDGE_CAPTURE = $Capture
+                Import-Module $ModulePath -Force -ErrorAction Stop
+                [IO.File]::WriteAllText($Ready, 'ready')
+                Invoke-CockpitImage -Prompt 'legacy lock domain' -Out $Out -Quality low -CockpitPath $Cockpit -RuntimeDirectory $Runtime -NodePath $Node -BridgeCliPath $Bridge
+            }
+            $poolScript = {
+                param($PoolModulePath, $Accounts, $AccountFile, $Node, $Bridge, $Runtime, $Out, $Capture)
+                $env:FAKE_BRIDGE_MODE = 'success'
+                $env:FAKE_BRIDGE_DELAY_MS = '600'
+                $env:FAKE_BRIDGE_CAPTURE = $Capture
+                Import-Module $PoolModulePath -Force -ErrorAction Stop
+                Invoke-CockpitPoolImage -Prompt 'pool lock domain' -Out $Out -Quality low -AccountDirectory $Accounts -AccountFile $AccountFile -AccountIndex 1 -QueueTimeoutSeconds 10 -RuntimeRoot $Runtime -NodePath $Node -BridgeCliPath $Bridge
+            }
+
+            $jobs += Start-Job -ScriptBlock $legacyScript -ArgumentList $modulePath,$node,$bridge,$accountFile,(Join-Path $root 'legacy-runtime'),(Join-Path $root 'legacy.png'),(Join-Path $root 'legacy.json'),$legacyReady
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while (-not (Test-Path -LiteralPath $legacyReady) -and $wait.Elapsed.TotalSeconds -lt 5) {
+                Start-Sleep -Milliseconds 50
+            }
+            Assert-True (Test-Path -LiteralPath $legacyReady -PathType Leaf) 'legacy process must reach its invocation'
+            Start-Sleep -Milliseconds 800
+            $jobs += Start-Job -ScriptBlock $poolScript -ArgumentList $poolModulePath,$accounts,$accountFile,$node,$bridge,(Join-Path $root 'pool-runtime'),(Join-Path $root 'pool.png'),(Join-Path $root 'pool.json')
+
+            $completed = Wait-Job -Job $jobs -Timeout 30
+            Assert-Equal 2 @($completed).Count 'legacy and pool calls must both finish'
+            foreach ($job in $jobs) {
+                [void](Receive-Job -Job $job -ErrorAction Stop)
+                Assert-Equal 'Completed' $job.State 'cross-entry job must complete successfully'
+            }
+
+            $legacy = [IO.File]::ReadAllText((Join-Path $root 'legacy.json')) | ConvertFrom-Json
+            $pool = [IO.File]::ReadAllText((Join-Path $root 'pool.json')) | ConvertFrom-Json
+            $nonOverlapping = ([long]$legacy.ended -le [long]$pool.started) -or ([long]$pool.ended -le [long]$legacy.started)
+            Assert-True $nonOverlapping 'legacy and pool Bridge windows for one account must not overlap'
         }
         finally {
             foreach ($job in $jobs) {
