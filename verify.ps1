@@ -36,6 +36,7 @@ $installPath = Resolve-VerifyPath -Path $InstallDir
 $codexPath = Resolve-VerifyPath -Path $CodexHome
 $configPath = Join-Path $codexPath 'config.toml'
 $manifestPath = Join-Path $installPath 'package.json'
+$proxyPath = Join-Path $installPath 'gpttoimage-mcp-proxy.mjs'
 $bridgeCliPath = Join-Path $installPath 'node_modules\chatgpt-bridge\dist\cli.js'
 $verifierPath = Join-Path $PSScriptRoot 'scripts\verify-mcp.mjs'
 $resolvedNode = $null
@@ -80,6 +81,13 @@ Invoke-VerificationCheck -Name 'Bridge CLI entry' -Action {
     Write-Host "       $bridgeCliPath"
 }
 
+Invoke-VerificationCheck -Name 'Dynamic MCP chat proxy' -Action {
+    if (-not (Test-Path -LiteralPath $proxyPath -PathType Leaf)) {
+        throw "MCP proxy not found: $proxyPath"
+    }
+    Write-Host "       $proxyPath"
+}
+
 Invoke-VerificationCheck -Name 'Managed Codex MCP configuration' -Action {
     if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
         throw "Codex config not found: $configPath"
@@ -93,7 +101,7 @@ Invoke-VerificationCheck -Name 'Managed Codex MCP configuration' -Action {
     if ($begin -ne 1 -or $end -ne 1) {
         throw "Expected exactly one managed block; found begin=$begin end=$end."
     }
-    $expected = New-GptToImageManagedBlock -NodePath $resolvedNode -CliPath $bridgeCliPath
+    $expected = New-GptToImageManagedBlock -NodePath $resolvedNode -ProxyPath $proxyPath -CliPath $bridgeCliPath
     if (-not $config.Contains($expected)) {
         throw 'Managed block paths or timeout settings do not match this installation.'
     }
@@ -116,6 +124,9 @@ try {
     }
 
     Invoke-VerificationCheck -Name 'MCP initialize and required tools' -Action {
+        if (-not (Test-Path -LiteralPath $proxyPath -PathType Leaf)) {
+            throw "MCP proxy not found: $proxyPath"
+        }
         if (-not (Test-Path -LiteralPath $bridgeCliPath -PathType Leaf)) {
             throw "Bridge CLI not found: $bridgeCliPath"
         }
@@ -127,10 +138,10 @@ try {
             '--node'
             $resolvedNode
             '--cli'
-            $bridgeCliPath
+            $proxyPath
             '--timeout'
             '30000'
-            '--server-arg=mcp'
+            "--server-arg=--cli=$bridgeCliPath"
         ) -WorkingDirectory $installPath | Out-Host
     }
 }

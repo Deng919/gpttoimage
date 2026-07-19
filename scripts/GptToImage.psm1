@@ -68,17 +68,19 @@ function Get-GptToImageManagedBlockMatch {
 function New-GptToImageManagedBlock {
     param(
         [Parameter(Mandatory)][string]$NodePath,
+        [Parameter(Mandatory)][string]$ProxyPath,
         [Parameter(Mandatory)][string]$CliPath
     )
 
     $node = ConvertTo-GptToImageTomlString -Value $NodePath
+    $proxy = ConvertTo-GptToImageTomlString -Value $ProxyPath
     $cli = ConvertTo-GptToImageTomlString -Value $CliPath
 
     return @(
         $script:GptToImageBeginMarker
         '[mcp_servers.chatgpt_bridge]'
         "command = `"$node`""
-        "args = [`"$cli`", `"mcp`"]"
+        "args = [`"$proxy`", `"--cli`", `"$cli`"]"
         'startup_timeout_sec = 30'
         'tool_timeout_sec = 300'
         $script:GptToImageEndMarker

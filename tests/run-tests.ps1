@@ -82,6 +82,7 @@ $endMarker = '# <<< gpttoimage managed block <<<'
 Invoke-Test 'New managed block is exact and TOML-escapes Windows paths' {
     $block = New-GptToImageManagedBlock `
         -NodePath 'C:\Program Files\nodejs\node.exe' `
+        -ProxyPath 'D:\AI 项目\gpttoimage-mcp-proxy.mjs' `
         -CliPath 'D:\AI 项目\node_modules\chatgpt-bridge\dist\cli.js'
     $intendedChinese = ([string][char]0x9879) + ([string][char]0x76EE)
 
@@ -89,7 +90,7 @@ Invoke-Test 'New managed block is exact and TOML-escapes Windows paths' {
 # >>> gpttoimage managed block >>>
 [mcp_servers.chatgpt_bridge]
 command = "C:\\Program Files\\nodejs\\node.exe"
-args = ["D:\\AI 项目\\node_modules\\chatgpt-bridge\\dist\\cli.js", "mcp"]
+args = ["D:\\AI 项目\\gpttoimage-mcp-proxy.mjs", "--cli", "D:\\AI 项目\\node_modules\\chatgpt-bridge\\dist\\cli.js"]
 startup_timeout_sec = 30
 tool_timeout_sec = 300
 # <<< gpttoimage managed block <<<
@@ -104,6 +105,7 @@ tool_timeout_sec = 300
 Invoke-Test 'New managed block escapes a double quote in a Chinese path' {
     $block = New-GptToImageManagedBlock `
         -NodePath 'C:\Program Files\node"special\node.exe' `
+        -ProxyPath 'D:\AI 项目\gpttoimage-mcp-proxy.mjs' `
         -CliPath 'D:\AI 项目\chatgpt-bridge\cli.js'
 
     Assert-True ($block.Contains('command = "C:\\Program Files\\node\"special\\node.exe"')) 'double quotes and backslashes must be TOML escaped'
@@ -115,14 +117,14 @@ Invoke-Test 'New managed block TOML-escapes all prohibited control characters' {
         ([char]0x08) + ([char]0x09) + ([char]0x0A) + ([char]0x0C) + ([char]0x0D) +
         ([char]0x00) + ([char]0x01) + ([char]0x0B) + ([char]0x1F) + ([char]0x7F) +
         '"\node.exe'
-    $block = New-GptToImageManagedBlock -NodePath $nodePath -CliPath 'D:\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath $nodePath -ProxyPath 'D:\bridge\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\bridge\cli.js'
     $commandLine = $block -split "`n" | Where-Object { $_ -like 'command = *' }
 
     Assert-Equal 'command = "C:\\prefix\b\t\n\f\r\u0000\u0001\u000B\u001F\u007F\"\\node.exe"' $commandLine 'TOML basic strings must escape short and Unicode control characters'
 }
 
 Invoke-Test 'Set adds exactly one managed block to empty config' {
-    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath 'D:\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -ProxyPath 'D:\bridge\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\bridge\cli.js'
     $actual = Set-GptToImageManagedBlock -ConfigText '' -ManagedBlock $block
 
     Assert-Equal "$block`n" $actual 'empty config must contain only the managed block and one final LF'
@@ -131,7 +133,7 @@ Invoke-Test 'Set adds exactly one managed block to empty config' {
 
 Invoke-Test 'Set preserves unrelated nonempty config' {
     $config = "[features]`nnode_repl = true`n`n[mcp_servers.anysearch]`ncommand = 'search'`n"
-    $block = New-GptToImageManagedBlock -NodePath 'C:\Program Files\nodejs\node.exe' -CliPath 'D:\AI 项目\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath 'C:\Program Files\nodejs\node.exe' -ProxyPath 'D:\AI 项目\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\AI 项目\bridge\cli.js'
     $actual = Set-GptToImageManagedBlock -ConfigText $config -ManagedBlock $block
 
     Assert-True ($actual.Contains("[features]`nnode_repl = true")) 'features section must remain'
@@ -140,8 +142,8 @@ Invoke-Test 'Set preserves unrelated nonempty config' {
 }
 
 Invoke-Test 'Set replaces an existing managed block idempotently' {
-    $oldBlock = New-GptToImageManagedBlock -NodePath 'C:\Program Files\nodejs\node.exe' -CliPath 'D:\Old 项目\bridge\cli.js'
-    $newBlock = New-GptToImageManagedBlock -NodePath 'C:\Program Files\nodejs\node.exe' -CliPath 'E:\New 项目\bridge\cli.js'
+    $oldBlock = New-GptToImageManagedBlock -NodePath 'C:\Program Files\nodejs\node.exe' -ProxyPath 'D:\Old 项目\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\Old 项目\bridge\cli.js'
+    $newBlock = New-GptToImageManagedBlock -NodePath 'C:\Program Files\nodejs\node.exe' -ProxyPath 'E:\New 项目\gpttoimage-mcp-proxy.mjs' -CliPath 'E:\New 项目\bridge\cli.js'
     $initial = Set-GptToImageManagedBlock -ConfigText "[features]`nnode_repl = true`n" -ManagedBlock $oldBlock
     $updated = Set-GptToImageManagedBlock -ConfigText $initial -ManagedBlock $newBlock
     $reapplied = Set-GptToImageManagedBlock -ConfigText $updated -ManagedBlock $newBlock
@@ -154,7 +156,7 @@ Invoke-Test 'Set replaces an existing managed block idempotently' {
 
 Invoke-Test 'Remove deletes only the managed block' {
     $config = "[features]`nnode_repl = true`n`n[mcp_servers.anysearch]`ncommand = 'search'`n"
-    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath 'D:\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -ProxyPath 'D:\bridge\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\bridge\cli.js'
     $withBlock = Set-GptToImageManagedBlock -ConfigText $config -ManagedBlock $block
     $removed = Remove-GptToImageManagedBlock -ConfigText $withBlock
 
@@ -166,7 +168,7 @@ Invoke-Test 'Remove deletes only the managed block' {
 }
 
 Invoke-Test 'Set rejects an unmanaged same-name section outside a valid block' {
-    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath 'D:\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -ProxyPath 'D:\bridge\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\bridge\cli.js'
     $config = "$block`n`n[features]`nnode_repl = true`n`n[mcp_servers.chatgpt_bridge]`ncommand = 'other'`n"
 
     Assert-Throws {
@@ -175,7 +177,7 @@ Invoke-Test 'Set rejects an unmanaged same-name section outside a valid block' {
 }
 
 Invoke-Test 'Set rejects commented unmanaged table headers with surrounding whitespace' {
-    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath 'D:\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -ProxyPath 'D:\bridge\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\bridge\cli.js'
 
     Assert-Throws {
         Set-GptToImageManagedBlock -ConfigText "[mcp_servers.chatgpt_bridge] # user-owned`ncommand = 'other'`n" -ManagedBlock $block
@@ -186,7 +188,7 @@ Invoke-Test 'Set rejects commented unmanaged table headers with surrounding whit
 }
 
 Invoke-Test 'Set and Remove reject multiple managed blocks' {
-    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath 'D:\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -ProxyPath 'D:\bridge\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\bridge\cli.js'
     $config = "$block`n`n[features]`nnode_repl = true`n`n$block`n"
 
     Assert-Throws {
@@ -198,7 +200,7 @@ Invoke-Test 'Set and Remove reject multiple managed blocks' {
 }
 
 Invoke-Test 'Set normalizes CRLF and LF deterministically' {
-    $block = New-GptToImageManagedBlock -NodePath 'C:\Program Files\nodejs\node.exe' -CliPath 'D:\AI 项目\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath 'C:\Program Files\nodejs\node.exe' -ProxyPath 'D:\AI 项目\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\AI 项目\bridge\cli.js'
     $lf = "[features]`nnode_repl = true`n"
     $crlf = $lf.Replace("`n", "`r`n")
     $fromLf = Set-GptToImageManagedBlock -ConfigText $lf -ManagedBlock $block
@@ -211,7 +213,7 @@ Invoke-Test 'Set normalizes CRLF and LF deterministically' {
 }
 
 Invoke-Test 'Remove normalizes CRLF and ends in exactly one LF' {
-    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath 'D:\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -ProxyPath 'D:\bridge\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\bridge\cli.js'
     $lf = "[features]`nnode_repl = true`n`n$block`n"
     $crlf = $lf.Replace("`n", "`r`n")
     $removed = Remove-GptToImageManagedBlock -ConfigText $crlf
@@ -220,7 +222,7 @@ Invoke-Test 'Remove normalizes CRLF and ends in exactly one LF' {
 }
 
 Invoke-Test 'Set and Remove reject malformed marker pairs' {
-    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath 'D:\bridge\cli.js'
+    $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -ProxyPath 'D:\bridge\gpttoimage-mcp-proxy.mjs' -CliPath 'D:\bridge\cli.js'
     $missingEnd = "$beginMarker`n[mcp_servers.chatgpt_bridge]`ncommand = 'broken'`n"
     $loneEnd = "[features]`nnode_repl = true`n$endMarker`n"
 
@@ -407,8 +409,12 @@ exit /b 0
         $firstOutput = & powershell @arguments 2>&1 | Out-String
         Assert-Equal 0 $LASTEXITCODE 'first isolated install must succeed'
         $firstConfig = [IO.File]::ReadAllText($configPath, [Text.Encoding]::UTF8)
+        $installedProxy = Join-Path $installDir 'gpttoimage-mcp-proxy.mjs'
         Assert-True ($firstConfig.Contains('[features]')) 'unrelated config must remain'
         Assert-Equal 1 ([regex]::Matches($firstConfig, [regex]::Escape('# >>> gpttoimage managed block >>>')).Count) 'first install must create one block'
+        Assert-True (Test-Path -LiteralPath $installedProxy -PathType Leaf) 'installer must copy the MCP proxy into the runtime'
+        Assert-True ($firstConfig.Contains($installedProxy.Replace('\', '\\'))) 'managed config must launch the installed proxy'
+        Assert-True ($firstConfig.Contains('"--cli"')) 'managed config must pass the upstream CLI to the proxy'
         $runtimeManifest = [IO.File]::ReadAllText((Join-Path $installDir 'package.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json
         Assert-Equal '0.3.0' $runtimeManifest.dependencies.'chatgpt-bridge' 'installer must pin default bridge version'
 
@@ -498,12 +504,14 @@ Invoke-Test 'Verifier is read-only and detects broken installations' {
         $codexHome = Join-Path $root 'codex home'
         $configPath = Join-Path $codexHome 'config.toml'
         $cliPath = Join-Path $installDir 'node_modules\chatgpt-bridge\dist\cli.js'
+        $proxyPath = Join-Path $installDir 'gpttoimage-mcp-proxy.mjs'
         [IO.Directory]::CreateDirectory((Split-Path -Parent $cliPath)) | Out-Null
         [IO.Directory]::CreateDirectory($codexHome) | Out-Null
         Copy-Item -LiteralPath (Join-Path $repoRoot 'tests\fixtures\fake-mcp.mjs') -Destination $cliPath
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\chatgpt-bridge-mcp-proxy.mjs') -Destination $proxyPath
         Write-GptToImageUtf8NoBom -Path (Join-Path $installDir 'package.json') -Content ((New-GptToImageBridgeManifest -Version '0.3.0') + "`n")
         $node = Resolve-GptToImageExecutable -Name 'node.exe'
-        $block = New-GptToImageManagedBlock -NodePath $node -CliPath $cliPath
+        $block = New-GptToImageManagedBlock -NodePath $node -ProxyPath $proxyPath -CliPath $cliPath
         Write-GptToImageUtf8NoBom -Path $configPath -Content ("[features]`nnode_repl = true`n`n$block`n")
         $beforeHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
         $beforeWrite = (Get-Item -LiteralPath $configPath).LastWriteTimeUtc
@@ -525,6 +533,18 @@ Invoke-Test 'Verifier is read-only and detects broken installations' {
         Assert-True ($duplicateOutput -match '(?i)multiple|exactly one') 'duplicate-block error must be actionable'
 
         Write-GptToImageUtf8NoBom -Path $configPath -Content ("$block`n")
+        Remove-Item -LiteralPath $proxyPath -Force
+        $missingProxyHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $missingProxyOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
+        $missingProxyExit = $LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+        Assert-True ($missingProxyExit -ne 0) 'missing MCP proxy must fail verification'
+        Assert-True ($missingProxyOutput -match '(?i)proxy|not found|missing') 'missing-proxy error must be actionable'
+        Assert-Equal $missingProxyHash (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash 'failed proxy verification must not modify config'
+
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\chatgpt-bridge-mcp-proxy.mjs') -Destination $proxyPath
         Remove-Item -LiteralPath $cliPath -Force
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
@@ -550,7 +570,9 @@ Invoke-Test 'Uninstaller removes only managed state and is idempotent' {
         Write-GptToImageUtf8NoBom -Path (Join-Path $installDir 'keep.txt') -Content 'installed'
         $node = Resolve-GptToImageExecutable -Name 'node.exe'
         $cliPath = Join-Path $installDir 'node_modules\chatgpt-bridge\dist\cli.js'
-        $block = New-GptToImageManagedBlock -NodePath $node -CliPath $cliPath
+        $proxyPath = Join-Path $installDir 'gpttoimage-mcp-proxy.mjs'
+        Write-GptToImageUtf8NoBom -Path $proxyPath -Content 'proxy'
+        $block = New-GptToImageManagedBlock -NodePath $node -ProxyPath $proxyPath -CliPath $cliPath
         $unrelated = "[features]`nnode_repl = true`n"
         Write-GptToImageUtf8NoBom -Path $configPath -Content ("$unrelated`n$block`n")
         $uninstaller = Join-Path $repoRoot 'uninstall.ps1'
@@ -560,6 +582,7 @@ Invoke-Test 'Uninstaller removes only managed state and is idempotent' {
         Assert-True ($after.Contains('[features]')) 'uninstall must preserve unrelated config'
         Assert-True (-not $after.Contains('gpttoimage managed block')) 'uninstall must remove managed block'
         Assert-True (Test-Path -LiteralPath $installDir -PathType Container) 'default uninstall must keep installed files'
+        Assert-True (Test-Path -LiteralPath $proxyPath -PathType Leaf) 'default uninstall must preserve the installed proxy'
         Assert-True ($output.Contains($configPath)) 'uninstall output must name changed config'
 
         & $uninstaller -InstallDir $installDir -CodexHome $codexHome -Confirm:$false | Out-Null
@@ -584,7 +607,7 @@ Invoke-Test 'Uninstaller WhatIf writes nothing and rejects drive roots' {
         [IO.Directory]::CreateDirectory($installDir) | Out-Null
         [IO.Directory]::CreateDirectory($codexHome) | Out-Null
         Write-GptToImageUtf8NoBom -Path (Join-Path $installDir 'keep.txt') -Content 'installed'
-        $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -CliPath (Join-Path $installDir 'cli.js')
+        $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -ProxyPath (Join-Path $installDir 'gpttoimage-mcp-proxy.mjs') -CliPath (Join-Path $installDir 'cli.js')
         Write-GptToImageUtf8NoBom -Path $configPath -Content ("$block`n")
         $hash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
         $uninstaller = Join-Path $repoRoot 'uninstall.ps1'

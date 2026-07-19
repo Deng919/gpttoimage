@@ -34,11 +34,15 @@ function Resolve-ExplicitExecutable {
 
 $installPath = Resolve-InstallerPath -Path $InstallDir
 $codexPath = Resolve-InstallerPath -Path $CodexHome
+$sourceProxyPath = Join-Path $PSScriptRoot 'scripts\chatgpt-bridge-mcp-proxy.mjs'
 $configPath = Join-Path $codexPath 'config.toml'
 $authPath = Join-Path $codexPath 'auth.json'
 $installRoot = [IO.Path]::GetPathRoot($installPath)
 if ($installPath.TrimEnd('\', '/') -eq $installRoot.TrimEnd('\', '/')) {
     throw "InstallDir cannot be a drive root: $installPath"
+}
+if (-not (Test-Path -LiteralPath $sourceProxyPath -PathType Leaf)) {
+    throw "MCP proxy source not found: $sourceProxyPath"
 }
 
 $resolvedNode = Resolve-ExplicitExecutable -ExplicitPath $NodePath -FallbackName 'node.exe'
@@ -64,6 +68,7 @@ if (-not ($installApproved -and $configApproved)) {
 }
 
 $runtimeManifestPath = Join-Path $installPath 'package.json'
+$installedProxyPath = Join-Path $installPath 'gpttoimage-mcp-proxy.mjs'
 $bridgeCliPath = Join-Path $installPath 'node_modules\chatgpt-bridge\dist\cli.js'
 $verifierPath = Join-Path $PSScriptRoot 'scripts\verify-mcp.mjs'
 $temporaryConfigPath = Join-Path $codexPath ("config.toml.gpttoimage-{0}.tmp" -f [guid]::NewGuid().ToString('N'))
@@ -88,6 +93,7 @@ try {
     if (-not (Test-Path -LiteralPath $bridgeCliPath -PathType Leaf)) {
         throw "Installed bridge CLI not found: $bridgeCliPath"
     }
+    Copy-Item -LiteralPath $sourceProxyPath -Destination $installedProxyPath -Force -ErrorAction Stop
 
     if (-not $SkipDoctor) {
         Write-Host 'Running chatgpt-bridge doctor...'
@@ -100,7 +106,7 @@ try {
     else {
         ''
     }
-    $managedBlock = New-GptToImageManagedBlock -NodePath $resolvedNode -CliPath $bridgeCliPath
+    $managedBlock = New-GptToImageManagedBlock -NodePath $resolvedNode -ProxyPath $installedProxyPath -CliPath $bridgeCliPath
     $updatedConfig = Set-GptToImageManagedBlock -ConfigText $existingConfig -ManagedBlock $managedBlock
 
     [void][IO.Directory]::CreateDirectory($codexPath)
@@ -122,13 +128,14 @@ try {
         '--node'
         $resolvedNode
         '--cli'
-        $bridgeCliPath
+        $installedProxyPath
         '--timeout'
         '30000'
-        '--server-arg=mcp'
+        "--server-arg=--cli=$bridgeCliPath"
     ) -WorkingDirectory $installPath | Out-Host
 
     Write-Host "Installed chatgpt-bridge version: $BridgeVersion"
+    Write-Host "Installed MCP proxy: $installedProxyPath"
     Write-Host "Codex config: $configPath"
     if ($backupPath) { Write-Host "Config backup: $backupPath" }
     Write-Host 'Restart Codex before using chatgpt_bridge.'
