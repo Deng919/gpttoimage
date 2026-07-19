@@ -797,6 +797,116 @@ function Invoke-CockpitBridgeProcess {
     }
 }
 
+function Invoke-CockpitSelectedAccountImage {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Prompt,
+        [Parameter(Mandatory)][string]$Out,
+        [string]$Size = '1024x1024',
+        [string]$Quality = 'high',
+        [Alias('References')][string[]]$Reference = @(),
+        [Parameter(Mandatory)]$Candidate,
+        [Parameter(Mandatory)][string]$RuntimeRoot,
+        [Parameter(Mandatory)][string]$NodePath,
+        [Parameter(Mandatory)][string]$BridgeCliPath
+    )
+
+    Assert-CockpitImageArguments -Prompt $Prompt -Out $Out -Size $Size -Quality $Quality -Reference $Reference
+    if (-not [IO.Path]::IsPathRooted($RuntimeRoot)) {
+        throw 'RuntimeRoot must be absolute.'
+    }
+    if (-not [IO.File]::Exists($NodePath)) {
+        throw 'NodePath was not found.'
+    }
+    if (-not [IO.File]::Exists($BridgeCliPath)) {
+        throw 'BridgeCliPath was not found.'
+    }
+    foreach ($property in @('Account', 'AccountKey', 'SourcePath', 'OriginalFingerprint')) {
+        if ($Candidate.PSObject.Properties.Name -notcontains $property) {
+            throw 'Selected account candidate is incomplete.'
+        }
+    }
+    if ([string]$Candidate.AccountKey -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'Selected account key is invalid.'
+    }
+    if ([string]$Candidate.OriginalFingerprint -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'Selected account fingerprint is invalid.'
+    }
+    if (-not [IO.Path]::IsPathRooted([string]$Candidate.SourcePath)) {
+        throw 'Selected account source path is invalid.'
+    }
+    [void](Assert-CockpitAccount -Account $Candidate.Account)
+
+    $selectedRuntime = Join-Path ([IO.Path]::GetFullPath($RuntimeRoot)) ([string]$Candidate.AccountKey).ToUpperInvariant()
+    $authPath = $null
+    try {
+        Remove-CockpitRuntimeAuthFiles -RuntimeDirectory $selectedRuntime
+        $authPath = New-CockpitBridgeAuthFile -Account $Candidate.Account -RuntimeDirectory $selectedRuntime
+        $secretValues = @(
+            [string]$Candidate.Account.id_token,
+            [string]$Candidate.Account.access_token,
+            [string]$Candidate.Account.refresh_token,
+            [string]$Candidate.Account.account_id,
+            [string]$Candidate.AccountKey,
+            [string]$Candidate.SourcePath,
+            [string]$selectedRuntime,
+            [string]$authPath
+        )
+        if ($Candidate.Account.PSObject.Properties.Name -contains 'email') {
+            $secretValues += [string]$Candidate.Account.email
+        }
+
+        $processResult = Invoke-CockpitBridgeProcess `
+            -NodePath $NodePath `
+            -BridgeCliPath $BridgeCliPath `
+            -AuthPath $authPath `
+            -Prompt $Prompt `
+            -Out ([IO.Path]::GetFullPath($Out)) `
+            -Size $Size `
+            -Quality $Quality `
+            -Reference $Reference
+
+        $refreshed = Read-CockpitBridgeAuth -Path $authPath
+        $secretValues += @(
+            [string]$refreshed.id_token,
+            [string]$refreshed.access_token,
+            [string]$refreshed.refresh_token,
+            [string]$refreshed.account_id
+        )
+        $authUpdate = Update-CockpitAccountEntryFromBridgeAuth `
+            -SourcePath ([string]$Candidate.SourcePath) `
+            -AccountKey ([string]$Candidate.AccountKey) `
+            -OriginalFingerprint ([string]$Candidate.OriginalFingerprint) `
+            -BridgeAuthPath $authPath
+
+        if ($processResult.ExitCode -ne 0) {
+            $diagnostic = Protect-CockpitDiagnosticText -Text (($processResult.Stderr + "`n" + $processResult.Stdout).Trim()) -SecretValues $secretValues
+            if ($diagnostic.Length -gt 1000) { $diagnostic = $diagnostic.Substring(0, 1000) }
+            throw "Bridge image command failed with exit code $($processResult.ExitCode): $diagnostic"
+        }
+
+        try {
+            $result = $processResult.Stdout.Trim() | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            throw 'Bridge image command returned invalid JSON.'
+        }
+        if ($null -eq $result -or -not [bool]$result.ok) {
+            throw 'Bridge image command did not report success.'
+        }
+        if (-not [IO.File]::Exists([IO.Path]::GetFullPath($Out))) {
+            throw 'Bridge reported success but the output PNG was not created.'
+        }
+        $result | Add-Member -NotePropertyName auth_update -NotePropertyValue $authUpdate.Status -Force
+        return $result
+    }
+    finally {
+        if ($authPath -and [IO.File]::Exists($authPath)) {
+            Remove-CockpitBridgeAuthFile -Path $authPath
+        }
+    }
+}
+
 function Invoke-CockpitImage {
     [CmdletBinding()]
     param(
@@ -830,7 +940,6 @@ function Invoke-CockpitImage {
 
     $mutex = New-Object Threading.Mutex($false, (Get-CockpitMutexName -CockpitPath $CockpitPath))
     $lockTaken = $false
-    $authPath = $null
     try {
         try {
             $lockTaken = $mutex.WaitOne([TimeSpan]::FromMinutes(10))
@@ -852,67 +961,26 @@ function Invoke-CockpitImage {
                 source_format = 'cockpit_json_array'
             }
         }
-
-        Remove-CockpitRuntimeAuthFiles -RuntimeDirectory $RuntimeDirectory
-        $authPath = New-CockpitBridgeAuthFile -Account $source.Account -RuntimeDirectory $RuntimeDirectory
-        $secretValues = @(
-            [string]$source.Account.id_token,
-            [string]$source.Account.access_token,
-            [string]$source.Account.refresh_token,
-            [string]$source.Account.account_id
-        )
-        if ($source.Account.PSObject.Properties.Name -contains 'email') {
-            $secretValues += [string]$source.Account.email
+        $validated = Assert-CockpitAccount -Account $source.Account
+        $candidate = [pscustomobject]@{
+            Account = $source.Account
+            AccountKey = Get-CockpitAccountKey -AccountId $validated.AccessAccountId
+            SourcePath = $source.Path
+            SourceIndex = 1
+            OriginalFingerprint = Get-CockpitAccountFingerprint -Account $source.Account
         }
-
-        $processResult = Invoke-CockpitBridgeProcess `
-            -NodePath $NodePath `
-            -BridgeCliPath $BridgeCliPath `
-            -AuthPath $authPath `
+        return Invoke-CockpitSelectedAccountImage `
             -Prompt $Prompt `
-            -Out ([IO.Path]::GetFullPath($Out)) `
+            -Out $Out `
             -Size $Size `
             -Quality $Quality `
-            -Reference $Reference
-
-        $refreshed = Read-CockpitBridgeAuth -Path $authPath
-        $secretValues += @(
-            [string]$refreshed.id_token,
-            [string]$refreshed.access_token,
-            [string]$refreshed.refresh_token,
-            [string]$refreshed.account_id
-        )
-        $authUpdate = Update-CockpitAccountFromBridgeAuth `
-            -CockpitPath $CockpitPath `
-            -OriginalHash $source.RawHash `
-            -OriginalDocument $source.Document `
-            -BridgeAuthPath $authPath
-
-        if ($processResult.ExitCode -ne 0) {
-            $diagnostic = Protect-CockpitDiagnosticText -Text (($processResult.Stderr + "`n" + $processResult.Stdout).Trim()) -SecretValues $secretValues
-            if ($diagnostic.Length -gt 1000) { $diagnostic = $diagnostic.Substring(0, 1000) }
-            throw "Bridge image command failed with exit code $($processResult.ExitCode): $diagnostic"
-        }
-
-        try {
-            $result = $processResult.Stdout.Trim() | ConvertFrom-Json -ErrorAction Stop
-        }
-        catch {
-            throw 'Bridge image command returned invalid JSON.'
-        }
-        if ($null -eq $result -or -not [bool]$result.ok) {
-            throw 'Bridge image command did not report success.'
-        }
-        if (-not [IO.File]::Exists([IO.Path]::GetFullPath($Out))) {
-            throw 'Bridge reported success but the output PNG was not created.'
-        }
-        $result | Add-Member -NotePropertyName auth_update -NotePropertyValue $authUpdate.Status -Force
-        return $result
+            -Reference $Reference `
+            -Candidate $candidate `
+            -RuntimeRoot $RuntimeDirectory `
+            -NodePath $NodePath `
+            -BridgeCliPath $BridgeCliPath
     }
     finally {
-        if ($authPath -and [IO.File]::Exists($authPath)) {
-            Remove-CockpitBridgeAuthFile -Path $authPath
-        }
         if ($lockTaken) {
             $mutex.ReleaseMutex()
         }
@@ -932,5 +1000,6 @@ Export-ModuleMember -Function @(
     'Remove-CockpitRuntimeAuthFiles'
     'Update-CockpitAccountEntryFromBridgeAuth'
     'Update-CockpitAccountFromBridgeAuth'
+    'Invoke-CockpitSelectedAccountImage'
     'Invoke-CockpitImage'
 )

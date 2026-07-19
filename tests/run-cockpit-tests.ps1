@@ -779,6 +779,102 @@ if (Get-Module -Name CockpitImage) {
         }
     }
 
+    Invoke-Test 'Selected account invocation isolates runtime cleanup by account key' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-selected-runtime-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        $previousCapture = $env:FAKE_BRIDGE_CAPTURE
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'accounts.txt'
+            $runtimeRoot = Join-Path $root 'runtime-root'
+            $out = Join-Path $root 'selected.png'
+            $capture = Join-Path $root 'selected.json'
+            Write-TestJson -Path $cockpitPath -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_selected_runtime' -AccessAccountId 'acct_selected_runtime')
+            )
+            $poolModule = Get-Module CockpitPool
+            $candidate = (& $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 1 } $root $cockpitPath).Candidates[0]
+            $otherRuntime = Join-Path $runtimeRoot ('F' * 64)
+            [void][IO.Directory]::CreateDirectory($otherRuntime)
+            $otherAuth = Join-Path $otherRuntime ('auth-{0}.json' -f ([guid]::NewGuid().ToString('N')))
+            [IO.File]::WriteAllText($otherAuth, '{"keep":true}', (New-Object Text.UTF8Encoding($false)))
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $env:FAKE_BRIDGE_MODE = 'success'
+            $env:FAKE_BRIDGE_CAPTURE = $capture
+            $imageModule = Get-Module CockpitImage
+
+            $result = & $imageModule {
+                param($Prompt,$Out,$Candidate,$RuntimeRoot,$Node,$Bridge)
+                Invoke-CockpitSelectedAccountImage -Prompt $Prompt -Out $Out -Size 1024x1024 -Quality low -Reference @() -Candidate $Candidate -RuntimeRoot $RuntimeRoot -NodePath $Node -BridgeCliPath $Bridge
+            } 'selected account runtime' $out $candidate $runtimeRoot $node $bridge
+            $captured = [IO.File]::ReadAllText($capture, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            $selectedRuntime = Join-Path $runtimeRoot $candidate.AccountKey
+
+            Assert-True ([bool]$result.ok) 'selected account invocation must return Bridge success'
+            Assert-Equal 'Unchanged' $result.auth_update 'selected account invocation must report refresh status'
+            Assert-Equal 'acct_selected_runtime' $captured.test_account_id 'selected candidate must supply its own authentication'
+            Assert-True (Test-Path -LiteralPath $otherAuth -PathType Leaf) 'cleanup must not remove another account runtime auth'
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $selectedRuntime -Filter 'auth-*.json' -File -ErrorAction SilentlyContinue).Count 'selected account runtime auth must be cleaned'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            $env:FAKE_BRIDGE_CAPTURE = $previousCapture
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Selected account failure redacts identity source hash and runtime paths' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-selected-redact-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        $previousExtra = $env:FAKE_BRIDGE_EXTRA_SECRET
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $cockpitPath = Join-Path $root 'private-source.txt'
+            $runtimeRoot = Join-Path $root 'private-runtime'
+            Write-TestJson -Path $cockpitPath -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_selected_private' -AccessAccountId 'acct_selected_private')
+            )
+            $poolModule = Get-Module CockpitPool
+            $candidate = (& $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 1 } $root $cockpitPath).Candidates[0]
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $env:FAKE_BRIDGE_MODE = 'identity-fail'
+            $env:FAKE_BRIDGE_EXTRA_SECRET = $cockpitPath
+            $imageModule = Get-Module CockpitImage
+            $message = $null
+            try {
+                & $imageModule {
+                    param($Out,$Candidate,$RuntimeRoot,$Node,$Bridge)
+                    Invoke-CockpitSelectedAccountImage -Prompt 'redact' -Out $Out -Size 1024x1024 -Quality low -Reference @() -Candidate $Candidate -RuntimeRoot $RuntimeRoot -NodePath $Node -BridgeCliPath $Bridge
+                } (Join-Path $root 'fail.png') $candidate $runtimeRoot $node $bridge
+            }
+            catch {
+                $message = $_.Exception.Message
+            }
+
+            Assert-True (-not [string]::IsNullOrWhiteSpace($message)) 'selected account failure must throw'
+            Assert-True ($message -like '*Bridge image command failed*') 'selected account failure must come from the Bridge attempt'
+            foreach ($secret in @(
+                [string]$candidate.Account.id_token,
+                [string]$candidate.Account.access_token,
+                [string]$candidate.Account.refresh_token,
+                [string]$candidate.Account.account_id,
+                [string]$candidate.Account.email,
+                [string]$candidate.AccountKey,
+                [string]$candidate.SourcePath,
+                [string](Join-Path $runtimeRoot $candidate.AccountKey)
+            )) {
+                Assert-True (-not $message.Contains($secret)) 'selected account failure must redact every identity and path value'
+            }
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            $env:FAKE_BRIDGE_EXTRA_SECRET = $previousExtra
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
     Invoke-Test 'Each image invocation re-reads the current Cockpit account file' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-reread-' + [guid]::NewGuid())
         $previousMode = $env:FAKE_BRIDGE_MODE

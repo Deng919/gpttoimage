@@ -77,6 +77,21 @@ if (mode === 'rotate-fail') {
   process.exit(1);
 }
 
+if (mode === 'identity-fail') {
+  process.stderr.write(JSON.stringify({
+    ok: false,
+    error: [
+      auth.tokens.id_token,
+      auth.tokens.access_token,
+      auth.tokens.refresh_token,
+      auth.tokens.account_id,
+      authPath,
+      process.env.FAKE_BRIDGE_EXTRA_SECRET || '',
+    ].join(' '),
+  }) + '\n');
+  process.exit(1);
+}
+
 fs.mkdirSync(path.dirname(path.resolve(out)), { recursive: true });
 fs.writeFileSync(out, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
 process.stdout.write(JSON.stringify({
