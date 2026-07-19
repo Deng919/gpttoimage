@@ -4,7 +4,7 @@
 
 | 路线 | 生图入口 | 账号来源 | 适用条件 |
 | --- | --- | --- | --- |
-| Cockpit 账号池 | PowerShell `generate-current-account.ps1` | `D:\CodexTools\codexID\*.txt` | 本地订阅账号池或显式 Cockpit 账号生图 |
+| Cockpit 账号池 | PowerShell `generate-current-account.ps1` | `D:\CodexTools\codexID\*.txt`、`*.json` | 本地订阅账号池或显式 Cockpit 账号生图 |
 | Codex MCP | `chatgpt_bridge.generate_image` | `%USERPROFILE%\.codex\auth.json` | 用户明确要求 MCP，或需要 MCP 工具 |
 
 `chat` 和 `health` 只存在于 Codex MCP 路线。完整选择规则见 [架构说明](ARCHITECTURE.md)。
@@ -19,12 +19,12 @@
 D:\CodexTools\gpttoimage-session\generate-current-account.ps1
 ```
 
-包装器直接运行 Bridge `image` CLI，不经过 Codex MCP。它每次扫描账号池，等待期间也会重扫，所以增删 TXT 后无需重启 Codex。
+包装器直接运行 Bridge `image` CLI，不经过 Codex MCP。它每次扫描账号池，等待期间也会重扫，所以增删 TXT/JSON 后无需重启 Codex。
 
 当前入口脚本的默认依赖：
 
 ```text
-Cockpit pool: D:\CodexTools\codexID\*.txt
+Cockpit pool: D:\CodexTools\codexID\*.txt and *.json
 Node: C:\Users\xun\AppData\Local\Programs\nodejs\node.exe
 Bridge: D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js
 Runtime auth: %LOCALAPPDATA%\gpttoimage\session-runtime
@@ -42,8 +42,8 @@ Runtime auth: %LOCALAPPDATA%\gpttoimage\session-runtime
 | `-Quality` | string | 否 | `high` | `low`、`medium`、`high` 或 `auto`。 |
 | `-Reference` | string[] | 否 | 最多 8 个 | 绝对本地路径、HTTP(S) URL 或 data URL。多图必须传 PowerShell 数组。 |
 | `-DryRun` | switch | 否 | 关闭 | 扫描并校验账号池；不检查 Bridge 连通性、不调用上游、不创建图片。 |
-| `-AccountDirectory` | string | 否 | `D:\CodexTools\codexID` | 非递归扫描第一层 `*.txt`。 |
-| `-AccountFile` | string | 否 | 无 | 只从指定绝对 TXT 路径选择；旧 `-CockpitPath` 是兼容别名。 |
+| `-AccountDirectory` | string | 否 | `D:\CodexTools\codexID` | 非递归扫描第一层 `*.txt` 和 `*.json`。 |
+| `-AccountFile` | string | 否 | 无 | 只从指定绝对 TXT 或 JSON 路径选择；旧 `-CockpitPath` 是兼容别名。 |
 | `-AccountIndex` | int | 否 | 无，从 1 开始 | 与 `-AccountFile` 同用，精确选择数组项；显式账号失败时不换号。 |
 | `-QueueTimeoutSeconds` | int | 否 | `600` | 全部有效账号繁忙时的最长排队时间。 |
 | `-RuntimeDirectory` | string | 否 | `%LOCALAPPDATA%\gpttoimage\session-runtime` | 账号哈希隔离目录的根路径。 |
@@ -130,7 +130,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command `
   -Reference @('D:\References\subject.png','D:\References\lighting.jpg')"
 ```
 
-不同内部账号拥有独立 mutex 和运行目录，可以并行。相同账号即使重复出现在不同文件中仍串行。刷新写回另有短文件锁，因此同一 TXT 中不同账号可以并行生图并依次合并更新。包装器把 Bridge 子进程工作目录设为本地参考图的最小公共目录。
+不同内部账号拥有独立 mutex 和运行目录，可以并行。相同账号即使重复出现在不同文件中仍串行。刷新写回另有短文件锁，因此同一 TXT/JSON 中不同账号可以并行生图并依次合并更新。包装器把 Bridge 子进程工作目录设为本地参考图的最小公共目录。
 
 ## 接口 B：Codex MCP
 

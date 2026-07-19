@@ -1,5 +1,7 @@
 # Cockpit Account Pool Implementation Plan
 
+> Extension update: [Cockpit JSON Discovery Plan](2026-07-19-cockpit-json-discovery.md) expands the current source contract from top-level `*.txt` only to top-level `*.txt` and `*.json`. Where this historical plan says TXT-only, the extension update takes precedence.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add a safe multi-account Cockpit pool in front of the existing single-account image flow, with parallel unique accounts, per-account isolation, bounded queueing, one eligible retry, merged refresh write-back, and no identity disclosure.

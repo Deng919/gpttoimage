@@ -1,5 +1,7 @@
 # Cockpit Account Pool Design
 
+> Extension update: [Cockpit JSON Discovery Design](2026-07-19-cockpit-json-discovery-design.md) expands the current source contract from top-level `*.txt` only to top-level `*.txt` and `*.json`. Where this historical design says TXT-only, the extension update takes precedence.
+
 Date: 2026-07-19
 
 ## Goal

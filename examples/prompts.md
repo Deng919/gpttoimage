@@ -12,7 +12,7 @@
 D:\CodexTools\gpttoimage-session\generate-current-account.ps1
 ```
 
-它每次扫描 `D:\CodexTools\codexID\*.txt`，自动选择空闲账号；不同账号可并行，同一账号串行。不要调用 `chatgpt_bridge.generate_image` 或改用其他生图服务。
+它每次扫描 `D:\CodexTools\codexID\*.txt` 和 `*.json`，自动选择空闲账号；不同账号可并行，同一账号串行。不要调用 `chatgpt_bridge.generate_image` 或改用其他生图服务。
 
 ### 先校验账号池
 

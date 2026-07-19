@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Codex 中找不到 `chatgpt_bridge`，或 `chat` / `health` 失败 | MCP | 仓库根目录 `verify.ps1` |
 | 执行 `generate-current-account.ps1` 失败 | Cockpit | 同一包装器加 `-DryRun` |
-| 不确定正在用哪个账号源 | 先看调用入口 | MCP 用 `auth.json`；包装器扫描 `codexID\*.txt` |
+| 不确定正在用哪个账号源 | 先看调用入口 | MCP 用 `auth.json`；包装器扫描 `codexID\*.txt` 和 `*.json` |
 
 完整边界见 [架构说明](ARCHITECTURE.md)。任何认证错误都不应通过静默切换路线来规避。
 
@@ -122,28 +122,29 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 ```text
 D:\CodexTools\codexID\*.txt
+D:\CodexTools\codexID\*.json
 ```
 
 要求：
 
-- 只扫描目录第一层 TXT，不递归；
-- 每个 TXT 是 UTF-8 有效 JSON；
+- 只扫描目录第一层 TXT 和 JSON 文件，不递归；
+- 每个受支持文件是 UTF-8 有效 JSON；
 - 顶层是数组，可包含零个、一个或多个账号；
 - 必需认证字段存在且非空；
 - JWT 账号声明与 `account_id` 一致；
 - `last_refresh` 是有效 ISO-8601 时间。
 
-自动模式会跳过 malformed 文件和无效数组项，只在没有任何有效唯一账号时失败。不要让 AI、日志或诊断命令显示文件内容。若某项格式错误，从 Cockpit 重新导出并替换对应 TXT。
+自动模式会跳过 malformed 文件和无效数组项，只在没有任何有效唯一账号时失败。不要让 AI、日志或诊断命令显示文件内容。若某项格式错误，从 Cockpit 重新导出并替换对应 TXT/JSON。
 
 ### 新账号未进入池
 
 包装器每次调用及排队期间都会重新扫描，不使用进程缓存，因此不需要重启 Codex。检查：
 
 1. 调用入口确实是 `generate-current-account.ps1`，而不是 `chatgpt_bridge.generate_image`。
-2. 文件扩展名是 `.txt`，位于默认目录第一层而非子目录。
+2. 文件扩展名是 `.txt` 或 `.json`，位于默认目录第一层而非子目录。
 3. 文件顶层是数组，目标项通过必要字段和 JWT 账号一致性校验。
 4. `-DryRun` 的 `valid_accounts` 已增加；不要要求它输出账号、邮箱或 ID 来确认身份。
-5. 同一内部账号会按账号声明去重并串行，不会因复制成多个 TXT 而增加并发数。
+5. 同一内部账号会按账号声明去重并串行，不会因复制成多个 TXT/JSON 而增加并发数。
 
 包装器不会回退到 `auth.json`。自动池仅按契约在首次失败且无输出时换号重试一次；第二次失败后应修复 Cockpit 文件或上游问题。
 

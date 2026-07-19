@@ -7,7 +7,7 @@
 `gpttoimage` 不是单一入口，而是两个独立适配层：
 
 - **Codex MCP**：把 Bridge 作为 Codex MCP 服务运行，认证来自 Codex `auth.json`。
-- **Cockpit 账号池包装器**：每次调用前扫描本地 Cockpit TXT 池，锁定一个空闲账号，创建隔离的临时 Bridge 认证文件，然后直接执行 Bridge 的 `image` CLI。
+- **Cockpit 账号池包装器**：每次调用前扫描本地 Cockpit TXT/JSON 池，锁定一个空闲账号，创建隔离的临时 Bridge 认证文件，然后直接执行 Bridge 的 `image` CLI。
 
 两条路线可以使用同一个 `node.exe` 和同一个 `dist\cli.js`，但这不表示它们共享认证源、调用入口、验证命令或重载行为。
 
@@ -22,7 +22,7 @@ flowchart LR
     end
 
     subgraph B["路线 B：Cockpit 账号池"]
-        PW["generate-current-account.ps1"] --> CJ["codexID/*.txt"]
+        PW["generate-current-account.ps1"] --> CJ["codexID/*.(txt|json)"]
         PW --> PL["CockpitPool 调度与账号锁"]
         PW --> TA["受限临时 auth"]
         TA --> IC["Bridge CLI: image"]
@@ -80,7 +80,7 @@ MCP 提供：
 | 包装器入口 | `D:\CodexTools\gpttoimage-session\generate-current-account.ps1` | 校验参数、调度账号、调用单账号模块并输出安全 JSON |
 | 账号池模块 | `CockpitPool.psm1` | 扫描、过滤、去重、锁定、排队和一次换号重试 |
 | 单账号模块 | `CockpitImage.psm1` | 临时认证、Bridge 调用、脱敏和刷新合并写回 |
-| 账号源 | `D:\CodexTools\codexID\*.txt` | 顶层 Cockpit JSON 数组；每个文件可含多个账号 |
+| 账号源 | `D:\CodexTools\codexID\*.txt`、`*.json` | 顶层 Cockpit JSON 数组；每个文件可含多个账号 |
 | Bridge CLI | `D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js` | 由当前入口脚本的默认参数指定，直接执行 `image` 命令 |
 | Node | `C:\Users\xun\AppData\Local\Programs\nodejs\node.exe` | 由当前入口脚本的默认参数指定 |
 | 临时认证目录 | `%LOCALAPPDATA%\gpttoimage\session-runtime` | 保存单次调用的受限临时认证文件 |
@@ -90,7 +90,7 @@ MCP 提供：
 ### 账号发现与单次调用流程
 
 1. 校验提示词、绝对 PNG 输出路径、尺寸、质量和参考输入。
-2. 非递归扫描账号目录第一层全部 `*.txt`；跳过 malformed 文件和无效数组项，按内部账号声明去重。
+2. 非递归扫描账号目录第一层全部 `*.txt` 和 `*.json`；跳过 malformed 文件和无效数组项，按内部账号声明去重。
 3. 随机化有效候选并非阻塞尝试账号 mutex。不同账号可并行，同一账号跨文件重复时仍串行。
 4. 全部繁忙时每 250 ms 重扫，默认等待最多 600 秒，新加入的账号可在等待期间生效。
 5. 锁定账号后重新读取来源并验证目标仍然存在。

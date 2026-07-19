@@ -130,7 +130,7 @@ Invoke-Test 'Cockpit pool module imports' {
 }
 
 if (Get-Module -Name CockpitPool) {
-    Invoke-Test 'Pool discovery scans top-level TXT files and keeps valid unique accounts' {
+    Invoke-Test 'Pool discovery scans top-level TXT and JSON files and keeps valid unique accounts' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-discovery-' + [guid]::NewGuid())
         try {
             [void][IO.Directory]::CreateDirectory($root)
@@ -143,27 +143,27 @@ if (Get-Module -Name CockpitPool) {
                 $invalidEntry,
                 (New-FakeCockpitAccount -AccountId 'acct_pool_duplicate' -AccessAccountId 'acct_pool_duplicate')
             )
-            Write-TestJson -Path (Join-Path $root 'second.txt') -Value @(
+            Write-TestJson -Path (Join-Path $root 'second.json') -Value @(
                 (New-FakeCockpitAccount -AccountId 'acct_pool_two' -AccessAccountId 'acct_pool_two'),
                 (New-FakeCockpitAccount -AccountId 'acct_pool_duplicate' -AccessAccountId 'acct_pool_duplicate')
             )
             [IO.File]::WriteAllText((Join-Path $root 'malformed.txt'), '[{"x":1}', (New-Object Text.UTF8Encoding($false)))
             [IO.File]::WriteAllText((Join-Path $root 'object.txt'), '{"x":1}', (New-Object Text.UTF8Encoding($false)))
-            Write-TestJson -Path (Join-Path $root 'nested\hidden.txt') -Value @(
+            Write-TestJson -Path (Join-Path $root 'nested\hidden.json') -Value @(
                 (New-FakeCockpitAccount -AccountId 'acct_pool_hidden' -AccessAccountId 'acct_pool_hidden')
             )
-            [IO.File]::WriteAllText((Join-Path $root 'ignored.json'), 'not relevant', (New-Object Text.UTF8Encoding($false)))
+            [IO.File]::WriteAllText((Join-Path $root 'ignored.yaml'), 'not relevant', (New-Object Text.UTF8Encoding($false)))
 
             $poolModule = Get-Module CockpitPool
             $snapshot = & $poolModule { param($Directory) Get-CockpitPoolSnapshot -AccountDirectory $Directory } $root
 
-            Assert-Equal 4 $snapshot.FilesScanned 'only top-level TXT files must be scanned'
+            Assert-Equal 4 $snapshot.FilesScanned 'only top-level TXT and JSON files must be scanned'
             Assert-Equal 3 $snapshot.ValidAccounts 'three valid unique accounts must remain'
             Assert-Equal 2 $snapshot.InvalidFiles 'malformed and non-array files must be counted'
             Assert-Equal 1 $snapshot.InvalidEntries 'one invalid array entry must be counted'
             Assert-Equal 1 $snapshot.DuplicateAccounts 'one duplicate account must be counted'
             Assert-Equal 3 @($snapshot.Candidates).Count 'candidate list must contain unique accounts only'
-            Assert-True (-not (@($snapshot.Candidates.Account.account_id) -contains 'acct_pool_hidden')) 'nested TXT files must be ignored'
+            Assert-True (-not (@($snapshot.Candidates.Account.account_id) -contains 'acct_pool_hidden')) 'nested TXT and JSON files must be ignored'
         }
         finally {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
@@ -175,7 +175,7 @@ if (Get-Module -Name CockpitPool) {
         try {
             [void][IO.Directory]::CreateDirectory($root)
             $aPath = Join-Path $root 'a.txt'
-            $zPath = Join-Path $root 'z.txt'
+            $zPath = Join-Path $root 'z.json'
             Write-TestJson -Path $zPath -Value @(
                 (New-FakeCockpitAccount -AccountId 'acct_pool_same' -AccessAccountId 'acct_pool_same')
             )
@@ -195,6 +195,9 @@ if (Get-Module -Name CockpitPool) {
             $exact = & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 2 } $root $aPath
             Assert-Equal 1 $exact.ValidAccounts 'AccountIndex must select one entry'
             Assert-Equal 'acct_pool_selected' $exact.Candidates[0].Account.account_id 'one-based AccountIndex must select the requested entry'
+
+            $jsonExact = & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 1 } $root $zPath
+            Assert-Equal 1 $jsonExact.ValidAccounts 'explicit JSON AccountFile selection must be supported'
         }
         finally {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
@@ -207,15 +210,15 @@ if (Get-Module -Name CockpitPool) {
             [void][IO.Directory]::CreateDirectory($root)
             $validPath = Join-Path $root 'valid.txt'
             $invalidPath = Join-Path $root 'invalid.txt'
-            $jsonPath = Join-Path $root 'account.json'
+            $unsupportedPath = Join-Path $root 'account.yaml'
             Write-TestJson -Path $validPath -Value @((New-FakeCockpitAccount -AccountId 'acct_pool_secret_id' -AccessAccountId 'acct_pool_secret_id'))
             [IO.File]::WriteAllText($invalidPath, '[{"email":"private@example.invalid","access_token":"secret-pool-token"}]', (New-Object Text.UTF8Encoding($false)))
-            [IO.File]::WriteAllText($jsonPath, '[]', (New-Object Text.UTF8Encoding($false)))
+            [IO.File]::WriteAllText($unsupportedPath, '[]', (New-Object Text.UTF8Encoding($false)))
             $poolModule = Get-Module CockpitPool
 
             Assert-ThrowsLike { & $poolModule { param($Directory) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountIndex 1 } $root } '*requires AccountFile*' 'AccountIndex alone must fail'
             Assert-ThrowsLike { & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File } $root (Join-Path $root 'missing.txt') } '*not found*' 'missing AccountFile must fail'
-            Assert-ThrowsLike { & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File } $root $jsonPath } '*TXT*' 'non-TXT AccountFile must fail'
+            Assert-ThrowsLike { & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File } $root $unsupportedPath } '*TXT or JSON*' 'unsupported AccountFile extension must fail'
             Assert-ThrowsLike { & $poolModule { param($Directory, $File) Get-CockpitPoolSnapshot -AccountDirectory $Directory -AccountFile $File -AccountIndex 2 } $root $validPath } '*out of range*' 'out-of-range index must fail'
 
             try {
@@ -1617,8 +1620,8 @@ if (Get-Module -Name CockpitImage) {
             Assert-True $firstContent.Contains('explicit MCP chat/health requests') 'Agent block must keep MCP-only tools on the MCP route'
             Assert-True $firstContent.Contains('PowerShell array of up to eight values') 'Agent block must explain multi-reference array syntax'
             Assert-True $firstContent.Contains('same filesystem root') 'Agent block must explain the local-reference root constraint'
-            Assert-True $firstContent.Contains('scans top-level `*.txt` files') 'Agent block must explain non-recursive TXT pool scanning'
-            Assert-True $firstContent.Contains('multiple accounts per file') 'Agent block must allow multiple accounts per TXT'
+            Assert-True $firstContent.Contains('scans top-level `*.txt` and `*.json` files') 'Agent block must explain non-recursive TXT and JSON pool scanning'
+            Assert-True $firstContent.Contains('multiple accounts per file') 'Agent block must allow multiple accounts per supported file'
             Assert-True $firstContent.Contains('Different accounts may run concurrently') 'Agent block must explain distinct-account concurrency'
             Assert-True $firstContent.Contains('The same account remains serialized') 'Agent block must explain same-account serialization'
             Assert-Equal 1 $backups.Count 'first changed install must create one Agent backup'

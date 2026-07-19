@@ -111,12 +111,13 @@ function Get-CockpitPoolSnapshot {
     }
 
     $exactSelection = $hasIndex
+    $supportedExtensions = @('.txt', '.json')
     if (-not [string]::IsNullOrWhiteSpace($AccountFile)) {
         if (-not [IO.Path]::IsPathRooted($AccountFile)) {
-            throw 'AccountFile must be an absolute TXT path.'
+            throw 'AccountFile must be an absolute TXT or JSON path.'
         }
-        if ([IO.Path]::GetExtension($AccountFile) -ine '.txt') {
-            throw 'AccountFile must use the TXT extension.'
+        if ([IO.Path]::GetExtension($AccountFile) -notin $supportedExtensions) {
+            throw 'AccountFile must use the TXT or JSON extension.'
         }
         if (-not [IO.File]::Exists($AccountFile)) {
             throw 'Selected account file was not found.'
@@ -131,7 +132,8 @@ function Get-CockpitPoolSnapshot {
             throw 'Cockpit account directory was not found.'
         }
         $files = @(
-            Get-ChildItem -LiteralPath $AccountDirectory -Filter '*.txt' -File |
+            Get-ChildItem -LiteralPath $AccountDirectory -File |
+                Where-Object { $_.Extension -in $supportedExtensions } |
                 Sort-Object -Property FullName
         )
     }

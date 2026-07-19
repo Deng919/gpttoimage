@@ -36,8 +36,8 @@ function New-CockpitAgentBlock {
         ''
         'This machine has a per-invocation Cockpit account wrapper for ChatGPT subscription/web-backed image generation.'
         ('- Wrapper: `{0}`' -f $WrapperPath)
-        '- Account source: `D:\CodexTools\codexID`; the wrapper scans top-level `*.txt` files without recursing into subdirectories.'
-        '- Each TXT is a Cockpit JSON array and may contain multiple accounts per file. Invalid files or entries are skipped when other valid accounts remain.'
+        '- Account source: `D:\CodexTools\codexID`; the wrapper scans top-level `*.txt` and `*.json` files without recursing into subdirectories.'
+        '- Each TXT or JSON file is a Cockpit JSON array and may contain multiple accounts per file. Invalid files or entries are skipped when other valid accounts remain.'
         '- Different accounts may run concurrently. The same account remains serialized even if it appears in more than one file.'
         '- Routing precedence: for image generation with the local ChatGPT subscription, current Cockpit account, or a user-specified account, use this wrapper instead of `chatgpt_bridge.generate_image`.'
         '- Keep `chatgpt_bridge.chat` and `chatgpt_bridge.health` for explicit MCP chat/health requests. If the user explicitly requests MCP image generation, follow that request.'

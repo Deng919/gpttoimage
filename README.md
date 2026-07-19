@@ -3,7 +3,7 @@
 `gpttoimage` 是非官方 Windows 封装，用 [`chatgpt-bridge`](https://github.com/l0z4n0-a1/chatgpt-bridge) 把 ChatGPT 订阅能力接入 Codex。本项目提供两条**独立调用路线**：
 
 1. **Codex MCP 路线**：在对话中调用 `chatgpt_bridge.generate_image`、`chat` 和 `health`。
-2. **Cockpit 账号池路线**：执行 PowerShell 包装器，每次扫描本地 Cockpit TXT 池并选择一个空闲账号。
+2. **Cockpit 账号池路线**：执行 PowerShell 包装器，每次扫描本地 Cockpit TXT/JSON 池并选择一个空闲账号。
 
 两条路线可以指向同一个 Bridge CLI，但不会共享入口或认证选择逻辑。完整边界见 [架构说明](docs/ARCHITECTURE.md)。
 
@@ -11,7 +11,7 @@
 
 | 你的需求 | 应使用的路线 | 调用入口 | 账号来源 | 检查命令 | 是否需要重启 Codex |
 | --- | --- | --- | --- | --- | --- |
-| 使用本地 Cockpit 账号池生图 | Cockpit 账号池 | `generate-current-account.ps1` | `D:\CodexTools\codexID\*.txt` | 包装器 `-DryRun` | 增删账号后不需要 |
+| 使用本地 Cockpit 账号池生图 | Cockpit 账号池 | `generate-current-account.ps1` | `D:\CodexTools\codexID\*.txt`、`*.json` | 包装器 `-DryRun` | 增删账号后不需要 |
 | 调用 `chat` 或 `health` | Codex MCP | `chatgpt_bridge.chat` / `health` | `%USERPROFILE%\.codex\auth.json` | `verify.ps1` | MCP 配置变化后需要 |
 | 用户明确要求 `chatgpt_bridge.generate_image` | Codex MCP | `chatgpt_bridge.generate_image` | `%USERPROFILE%\.codex\auth.json` | `verify.ps1` | MCP 配置变化后需要 |
 | 只说“用本地 ChatGPT 订阅生图”，且已安装 Cockpit Agent 规则 | Cockpit 账号池 | `generate-current-account.ps1` | 当前账号池 | 包装器 `-DryRun` | 不需要 |
@@ -32,7 +32,7 @@
 - Node.js 22 或更高版本。
 - ChatGPT 账户具备相应功能和可用额度。
 
-MCP 安装还需要 `npm.cmd` 和已登录 Codex 的 `%USERPROFILE%\.codex\auth.json`。Cockpit 路线还需要账号目录中至少一个包含有效账号的 Cockpit JSON 数组 TXT。
+MCP 安装还需要 `npm.cmd` 和已登录 Codex 的 `%USERPROFILE%\.codex\auth.json`。Cockpit 路线还需要账号目录中至少一个包含有效账号的 Cockpit JSON 数组 TXT 或 JSON 文件。
 
 ```powershell
 node --version
@@ -91,9 +91,10 @@ D:\CodexTools\gpttoimage-session\generate-current-account.ps1
 
 ```text
 D:\CodexTools\codexID\*.txt
+D:\CodexTools\codexID\*.json
 ```
 
-包装器只扫描目录第一层的 `*.txt`，不递归子目录，也不按文件名分配优先级。每个 TXT 必须是 UTF-8 Cockpit JSON 数组，可以包含零个、一个或多个账号对象。格式错误的文件和无效数组项会被跳过；只要池中仍有有效账号就可继续。账号必须具有非空的 `id_token`、`access_token`、`refresh_token`、`account_id` 和 `last_refresh` 字段，但包装器不会打印字段值。
+包装器只扫描目录第一层的 `*.txt` 和 `*.json`，不递归子目录，也不按文件名分配优先级。每个受支持文件必须是 UTF-8 Cockpit JSON 数组，可以包含零个、一个或多个账号对象。格式错误的文件和无效数组项会被跳过；只要池中仍有有效账号就可继续。账号必须具有非空的 `id_token`、`access_token`、`refresh_token`、`account_id` 和 `last_refresh` 字段，但包装器不会打印字段值。
 
 安装器还会备份并幂等更新 `%USERPROFILE%\.codex\AGENTS.md` 的专用管理块，明确把“本地订阅生图”路由到账号池包装器。它不会删除其他 Agent 指令。
 
@@ -118,7 +119,7 @@ powershell -NoProfile -ExecutionPolicy Bypass `
   -Quality high
 ```
 
-增删或替换目录中的 TXT 后，下一次调用或等待中的下一次重扫会读取新池，无需重启 Codex。不同账号可以并行；同一账号即使重复出现在多个文件中也会串行。全部账号繁忙时默认排队 600 秒。自动模式首次失败且未产生输出文件时，会换一个账号重试一次；显式指定账号不会换号。包装器不会回退到 `%USERPROFILE%\.codex\auth.json`。
+增删或替换目录中的 TXT/JSON 后，下一次调用或等待中的下一次重扫会读取新池，无需重启 Codex。不同账号可以并行；同一账号即使重复出现在多个文件中也会串行。全部账号繁忙时默认排队 600 秒。自动模式首次失败且未产生输出文件时，会换一个账号重试一次；显式指定账号不会换号。包装器不会回退到 `%USERPROFILE%\.codex\auth.json`。
 
 显式限制到一个文件或数组项：
 
@@ -185,7 +186,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveFiles
 ```
 
-`uninstall.ps1` **不会**删除 Cockpit 包装器、账号池 TXT 或 Cockpit Agent 管理块。`install.ps1` 也**不会**安装或更新 Cockpit 包装器。
+`uninstall.ps1` **不会**删除 Cockpit 包装器、账号池 TXT/JSON 或 Cockpit Agent 管理块。`install.ps1` 也**不会**安装或更新 Cockpit 包装器。
 
 ## 文档入口
 

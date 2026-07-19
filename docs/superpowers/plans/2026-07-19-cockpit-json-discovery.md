@@ -86,7 +86,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps
 powershell -NoProfile -ExecutionPolicy Bypass -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 -Prompt dry-run -Out D:\Downloads\gpttoimage-tests\account-pool-20260719\dry-run.png -DryRun
 ```
 
-Expected: installed dry-run scans all four current top-level account files and reports four valid unique accounts without creating the output PNG.
+Expected: installed dry-run scans all four current top-level account files, reports the aggregate valid-unique and duplicate counts accurately, and does not create the output PNG.
 
 - [ ] **Step 4: Commit and push main**
 
