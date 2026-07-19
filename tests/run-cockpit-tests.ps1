@@ -1274,9 +1274,47 @@ if (Get-Module -Name CockpitImage) {
             Assert-Equal 1 $lines.Count 'public wrapper must emit one JSON line'
             Assert-True ([bool]$result.ok) 'public wrapper result must report success'
             Assert-Equal ([IO.Path]::GetFullPath($out)) $result.file 'public wrapper must return the absolute output path'
+            Assert-Equal 1 $result.attempts 'legacy CockpitPath alias must route through one pool attempt'
         }
         finally {
             $env:FAKE_BRIDGE_MODE = $previousMode
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Public wrapper exposes aggregate pool dry-run and exact selectors' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-cockpit-entry-pool-' + [guid]::NewGuid())
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accountFile = Join-Path $root 'accounts.txt'
+            Write-TestJson -Path $accountFile -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_entry_pool_one' -AccessAccountId 'acct_entry_pool_one'),
+                (New-FakeCockpitAccount -AccountId 'acct_entry_pool_two' -AccessAccountId 'acct_entry_pool_two')
+            )
+            $entry = Join-Path $repoRoot 'scripts\Invoke-CockpitImage.ps1'
+            $out = Join-Path $root 'dry-run.png'
+            $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $entry `
+                -Prompt 'dry-run' `
+                -Out $out `
+                -DryRun `
+                -AccountDirectory $root `
+                -AccountFile $accountFile `
+                -AccountIndex 2 `
+                -QueueTimeoutSeconds 7 `
+                -RuntimeDirectory (Join-Path $root 'runtime') `
+                -NodePath 'C:\does-not-run\node.exe' `
+                -BridgeCliPath 'C:\does-not-run\bridge.js'
+            $exitCode = $LASTEXITCODE
+            $lines = @($output)
+            $result = ($lines -join "`n") | ConvertFrom-Json
+
+            Assert-Equal 0 $exitCode 'pool dry-run wrapper must exit zero'
+            Assert-Equal 1 $lines.Count 'pool dry-run wrapper must emit one JSON line'
+            Assert-True ([bool]$result.dry_run) 'pool dry-run must report dry_run'
+            Assert-Equal 1 $result.valid_accounts 'exact selector must validate one account'
+            Assert-True (-not (Test-Path -LiteralPath $out)) 'pool dry-run must not create output'
+        }
+        finally {
             if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         }
     }
@@ -1293,6 +1331,14 @@ if (Get-Module -Name CockpitImage) {
 
         Assert-Equal 0 $parseErrors.Count 'entry script must parse without errors'
         Assert-Equal $expected $evaluated 'Bridge default must match the current local installation path'
+
+        $accountDirectoryParameter = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'AccountDirectory' }
+        $accountDirectoryExpression = $accountDirectoryParameter.DefaultValue.Extent.Text
+        $accountDirectoryDefault = & ([scriptblock]::Create($accountDirectoryExpression))
+        Assert-Equal 'D:\CodexTools\codexID' $accountDirectoryDefault 'entry script must default to the account pool directory'
+
+        $timeoutParameter = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'QueueTimeoutSeconds' }
+        Assert-Equal '600' $timeoutParameter.DefaultValue.Extent.Text 'entry script must default to a 600-second queue timeout'
     }
 
     Invoke-Test 'Cockpit wrapper installer WhatIf performs no writes' {
@@ -1331,6 +1377,7 @@ if (Get-Module -Name CockpitImage) {
 
             Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'generate-current-account.ps1') -PathType Leaf) 'installed entry script must exist'
             Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'CockpitImage.psm1') -PathType Leaf) 'installed module must exist'
+            Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'CockpitPool.psm1') -PathType Leaf) 'installed pool module must exist'
             Assert-True $firstContent.Contains($original.TrimEnd()) 'existing Agent instructions must be preserved'
             Assert-Equal 1 ([regex]::Matches($firstContent, [regex]::Escape('<!-- >>> gpttoimage cockpit wrapper >>> -->')).Count) 'one Agent managed block must exist'
             Assert-True $firstContent.Contains((Join-Path $installDir 'generate-current-account.ps1')) 'Agent block must name the installed wrapper'
@@ -1339,6 +1386,10 @@ if (Get-Module -Name CockpitImage) {
             Assert-True $firstContent.Contains('explicit MCP chat/health requests') 'Agent block must keep MCP-only tools on the MCP route'
             Assert-True $firstContent.Contains('PowerShell array of up to eight values') 'Agent block must explain multi-reference array syntax'
             Assert-True $firstContent.Contains('same filesystem root') 'Agent block must explain the local-reference root constraint'
+            Assert-True $firstContent.Contains('scans top-level `*.txt` files') 'Agent block must explain non-recursive TXT pool scanning'
+            Assert-True $firstContent.Contains('multiple accounts per file') 'Agent block must allow multiple accounts per TXT'
+            Assert-True $firstContent.Contains('Different accounts may run concurrently') 'Agent block must explain distinct-account concurrency'
+            Assert-True $firstContent.Contains('The same account remains serialized') 'Agent block must explain same-account serialization'
             Assert-Equal 1 $backups.Count 'first changed install must create one Agent backup'
             Assert-Equal $original ([IO.File]::ReadAllText($backups[0].FullName, [Text.Encoding]::UTF8)) 'Agent backup bytes must preserve original text'
 

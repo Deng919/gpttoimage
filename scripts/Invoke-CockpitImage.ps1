@@ -6,7 +6,10 @@ param(
     [string]$Quality = 'high',
     [Alias('References')][string[]]$Reference = @(),
     [switch]$DryRun,
-    [string]$CockpitPath = 'D:\CodexTools\codexID\codexID.txt',
+    [string]$AccountDirectory = 'D:\CodexTools\codexID',
+    [Alias('CockpitPath')][string]$AccountFile,
+    [ValidateRange(1, 2147483647)][Nullable[int]]$AccountIndex,
+    [ValidateRange(1, 86400)][int]$QueueTimeoutSeconds = 600,
     [string]$RuntimeDirectory = (Join-Path $env:LOCALAPPDATA 'gpttoimage\session-runtime'),
     [string]$NodePath = 'C:\Users\xun\AppData\Local\Programs\nodejs\node.exe',
     [string]$BridgeCliPath = 'D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
@@ -14,20 +17,30 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'CockpitImage.psm1') -Force -ErrorAction Stop
+Import-Module (Join-Path $PSScriptRoot 'CockpitPool.psm1') -Force -ErrorAction Stop
 
 try {
-    $result = Invoke-CockpitImage `
-        -Prompt $Prompt `
-        -Out $Out `
-        -Size $Size `
-        -Quality $Quality `
-        -Reference $Reference `
-        -DryRun:$DryRun `
-        -CockpitPath $CockpitPath `
-        -RuntimeDirectory $RuntimeDirectory `
-        -NodePath $NodePath `
-        -BridgeCliPath $BridgeCliPath
+    $parameters = @{
+        Prompt = $Prompt
+        Out = $Out
+        Size = $Size
+        Quality = $Quality
+        Reference = $Reference
+        DryRun = $DryRun
+        AccountDirectory = $AccountDirectory
+        QueueTimeoutSeconds = $QueueTimeoutSeconds
+        RuntimeRoot = $RuntimeDirectory
+        NodePath = $NodePath
+        BridgeCliPath = $BridgeCliPath
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AccountFile)) {
+        $parameters.AccountFile = $AccountFile
+    }
+    if ($PSBoundParameters.ContainsKey('AccountIndex') -and $null -ne $AccountIndex) {
+        $parameters.AccountIndex = [int]$AccountIndex
+    }
 
+    $result = Invoke-CockpitPoolImage @parameters
     [Console]::Out.WriteLine((ConvertTo-Json -InputObject $result -Depth 10 -Compress))
     exit 0
 }

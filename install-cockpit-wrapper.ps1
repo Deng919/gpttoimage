@@ -36,7 +36,9 @@ function New-CockpitAgentBlock {
         ''
         'This machine has a per-invocation Cockpit account wrapper for ChatGPT subscription/web-backed image generation.'
         ('- Wrapper: `{0}`' -f $WrapperPath)
-        '- Account source: `D:\CodexTools\codexID\codexID.txt` (Cockpit JSON array containing exactly one selected account).'
+        '- Account source: `D:\CodexTools\codexID`; the wrapper scans top-level `*.txt` files without recursing into subdirectories.'
+        '- Each TXT is a Cockpit JSON array and may contain multiple accounts per file. Invalid files or entries are skipped when other valid accounts remain.'
+        '- Different accounts may run concurrently. The same account remains serialized even if it appears in more than one file.'
         '- Routing precedence: for image generation with the local ChatGPT subscription, current Cockpit account, or a user-specified account, use this wrapper instead of `chatgpt_bridge.generate_image`.'
         '- Keep `chatgpt_bridge.chat` and `chatgpt_bridge.health` for explicit MCP chat/health requests. If the user explicitly requests MCP image generation, follow that request.'
         '- For image generation through the local ChatGPT subscription, call the wrapper with `powershell -NoProfile -ExecutionPolicy Bypass -File <wrapper> -Prompt <text> -Out <absolute PNG>`, plus optional `-Size` and `-Quality`.'
@@ -86,16 +88,21 @@ $resolvedAgentsPath = Resolve-InstallerPath -Path $AgentsPath
 Assert-InstallerSafeDirectory -Path $resolvedInstallDir
 
 $sourceModule = Join-Path $PSScriptRoot 'scripts\CockpitImage.psm1'
+$sourcePoolModule = Join-Path $PSScriptRoot 'scripts\CockpitPool.psm1'
 $sourceEntry = Join-Path $PSScriptRoot 'scripts\Invoke-CockpitImage.ps1'
-if (-not [IO.File]::Exists($sourceModule) -or -not [IO.File]::Exists($sourceEntry)) {
+if (-not [IO.File]::Exists($sourceModule) -or
+    -not [IO.File]::Exists($sourcePoolModule) -or
+    -not [IO.File]::Exists($sourceEntry)) {
     throw 'Cockpit wrapper source files are missing from this repository.'
 }
 
 $installedModule = Join-Path $resolvedInstallDir 'CockpitImage.psm1'
+$installedPoolModule = Join-Path $resolvedInstallDir 'CockpitPool.psm1'
 $installedEntry = Join-Path $resolvedInstallDir 'generate-current-account.ps1'
 if ($PSCmdlet.ShouldProcess($resolvedInstallDir, 'Install Cockpit account image wrapper')) {
     [void][IO.Directory]::CreateDirectory($resolvedInstallDir)
     Copy-Item -LiteralPath $sourceModule -Destination $installedModule -Force -ErrorAction Stop
+    Copy-Item -LiteralPath $sourcePoolModule -Destination $installedPoolModule -Force -ErrorAction Stop
     Copy-Item -LiteralPath $sourceEntry -Destination $installedEntry -Force -ErrorAction Stop
 }
 
@@ -129,5 +136,6 @@ if ($updatedAgentsText -cne $existingAgentsText -and $PSCmdlet.ShouldProcess($re
 
 Write-Host "Installed wrapper: $installedEntry"
 Write-Host "Installed module: $installedModule"
+Write-Host "Installed pool module: $installedPoolModule"
 Write-Host "Agent instructions: $resolvedAgentsPath"
 if ($backupPath) { Write-Host "Agent backup: $backupPath" }
