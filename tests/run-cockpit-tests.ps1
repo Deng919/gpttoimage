@@ -627,6 +627,44 @@ if (Get-Module -Name CockpitPool) {
         }
     }
 
+    Invoke-Test 'Pool stops after one failed attempt when only one account is valid' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-one-failure-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        $previousCaptureDir = $env:FAKE_BRIDGE_CAPTURE_DIR
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accounts = Join-Path $root 'accounts'
+            [void][IO.Directory]::CreateDirectory($accounts)
+            Write-TestJson -Path (Join-Path $accounts 'pool.txt') -Value @(
+                (New-FakeCockpitAccount -AccountId 'acct_single_failure' -AccessAccountId 'acct_single_failure')
+            )
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $captureDir = Join-Path $root 'captures'
+            $env:FAKE_BRIDGE_MODE = 'fail'
+            $env:FAKE_BRIDGE_CAPTURE_DIR = $captureDir
+
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            $message = $null
+            try {
+                Invoke-CockpitPoolImage -Prompt 'one failure' -Out (Join-Path $root 'failure.png') -Quality low -AccountDirectory $accounts -QueueTimeoutSeconds 3 -RuntimeRoot (Join-Path $root 'runtime') -NodePath $node -BridgeCliPath $bridge
+            }
+            catch {
+                $message = $_.Exception.Message
+            }
+            $watch.Stop()
+
+            Assert-True ($message -like '*after 1 attempt(s)*') 'one valid account must produce exactly one failed attempt'
+            Assert-Equal 1 @(Get-ChildItem -LiteralPath $captureDir -Filter '*.json' -File).Count 'one valid account must invoke Bridge exactly once'
+            Assert-True ($watch.Elapsed.TotalSeconds -lt 2) 'one-account failure must not wait for the queue timeout'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            $env:FAKE_BRIDGE_CAPTURE_DIR = $previousCaptureDir
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
     Invoke-Test 'Pool does not retry after output creation or exact account selection' {
         $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-no-retry-' + [guid]::NewGuid())
         $previousMode = $env:FAKE_BRIDGE_MODE
@@ -843,7 +881,7 @@ if (Get-Module -Name CockpitImage) {
             $authPath = New-CockpitBridgeAuthFile -Account $account -RuntimeDirectory $root
             $auth = [IO.File]::ReadAllText($authPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
             $bytes = [IO.File]::ReadAllBytes($authPath)
-            $acl = Get-Acl -LiteralPath $authPath
+            $acl = (Get-Item -LiteralPath $authPath -ErrorAction Stop).GetAccessControl()
             $currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
             $allowRules = @($acl.Access | Where-Object { $_.AccessControlType -eq 'Allow' })
 
@@ -1553,7 +1591,98 @@ if (Get-Module -Name CockpitImage) {
         }
     }
 
-    Invoke-Test 'Public wrapper default Bridge path matches the current local installation' {
+    Invoke-Test 'Pool chat forwards prompt system and model through selected account auth' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-pool-chat-' + [guid]::NewGuid())
+        $previousMode = $env:FAKE_BRIDGE_MODE
+        $previousCapture = $env:FAKE_BRIDGE_CAPTURE
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $accountFile = Join-Path $root 'account.txt'
+            $runtimeRoot = Join-Path $root 'runtime'
+            $capture = Join-Path $root 'chat-capture.json'
+            Write-TestJson -Path $accountFile -Value @((New-FakeCockpitAccount -AccountId 'acct_chat_test' -AccessAccountId 'acct_chat_test'))
+            $node = (Get-Command node.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            $bridge = Join-Path $repoRoot 'tests\fixtures\fake-image-bridge.mjs'
+            $env:FAKE_BRIDGE_MODE = 'success'
+            $env:FAKE_BRIDGE_CAPTURE = $capture
+
+            $chatParameters = @{
+                Prompt = 'hello account pool'
+                System = 'answer briefly'
+                Model = 'gpt-5-chat-test'
+                AccountDirectory = $root
+                AccountFile = $accountFile
+                RuntimeRoot = $runtimeRoot
+                NodePath = $node
+                BridgeCliPath = $bridge
+            }
+            $result = Invoke-CockpitPoolChat @chatParameters
+            $captured = [IO.File]::ReadAllText($capture, [Text.Encoding]::UTF8) | ConvertFrom-Json
+
+            Assert-True ([bool]$result.ok) 'pool chat must return a successful result'
+            Assert-Equal 'fake response: hello account pool' $result.content 'pool chat must return bridge text'
+            Assert-Equal 'gpt-5-chat-test' $result.model 'pool chat must report the selected model'
+            Assert-Equal 'hello account pool' $captured.request.prompt 'chat prompt must be forwarded through stdin JSON'
+            Assert-Equal 'answer briefly' $captured.request.system 'chat system prompt must be forwarded'
+            Assert-Equal 'acct_chat_test' $captured.test_account_id 'selected account auth must reach the bridge'
+            Assert-Equal 1 $result.attempts 'exact account chat must use one attempt'
+            Assert-Equal 0 @(Get-ChildItem -LiteralPath $runtimeRoot -Filter 'auth-*.json' -File -Recurse -ErrorAction SilentlyContinue).Count 'chat runtime auth must be cleaned'
+        }
+        finally {
+            $env:FAKE_BRIDGE_MODE = $previousMode
+            $env:FAKE_BRIDGE_CAPTURE = $previousCapture
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Image output lease serializes a path and rejects overwrite after waiting' {
+        $root = Join-Path ([IO.Path]::GetTempPath()) ('gpttoimage-output-lock-' + [guid]::NewGuid())
+        $jobs = @()
+        try {
+            [void][IO.Directory]::CreateDirectory($root)
+            $out = Join-Path $root 'same.png'
+            $ready = Join-Path $root 'ready.marker'
+            $holder = {
+                param($Module, $Out, $Ready)
+                Import-Module $Module -Force
+                $lease = Enter-CockpitImageOutputLease -Out $Out -Deadline ([DateTimeOffset]::UtcNow.AddSeconds(5))
+                try {
+                    [IO.File]::WriteAllText($Ready, 'ready')
+                    Start-Sleep -Milliseconds 700
+                    [IO.File]::WriteAllBytes($Out, [byte[]](137, 80, 78, 71, 13, 10, 26, 10))
+                }
+                finally {
+                    Exit-CockpitImageOutputLease -Lease $lease
+                }
+            }
+            $contender = {
+                param($Module, $Out)
+                Import-Module $Module -Force
+                try {
+                    $lease = Enter-CockpitImageOutputLease -Out $Out -Deadline ([DateTimeOffset]::UtcNow.AddSeconds(5))
+                    try { return 'unexpected-success' } finally { Exit-CockpitImageOutputLease -Lease $lease }
+                }
+                catch { return $_.Exception.Message }
+            }
+            $jobs += Start-Job -ScriptBlock $holder -ArgumentList $modulePath,$out,$ready
+            $deadline = [DateTimeOffset]::UtcNow.AddSeconds(3)
+            while (-not (Test-Path -LiteralPath $ready -PathType Leaf) -and [DateTimeOffset]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+            Assert-True (Test-Path -LiteralPath $ready -PathType Leaf) 'holder must acquire the output lease'
+            $jobs += Start-Job -ScriptBlock $contender -ArgumentList $modulePath,$out
+            $null = $jobs | Wait-Job -Timeout 20
+            Assert-True (@($jobs | Where-Object { $_.State -ne 'Completed' }).Count -eq 0) 'both output lease jobs must finish'
+            $messages = @($jobs | Receive-Job | ForEach-Object { [string]$_ } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            Assert-True (@($messages | Where-Object { $_ -like '*already exists*' }).Count -eq 1) 'contender must reject the output created while it waited'
+            Assert-True (-not ($messages -contains 'unexpected-success')) 'contender must never acquire an already-created output path'
+        }
+        finally {
+            $jobs | Stop-Job -ErrorAction SilentlyContinue
+            $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+        }
+    }
+
+    Invoke-Test 'Public wrapper defaults to the shared LocalAppData Bridge installation' {
         $entry = Join-Path $repoRoot 'scripts\Invoke-CockpitImage.ps1'
         $tokens = $null
         $parseErrors = $null
@@ -1561,10 +1690,10 @@ if (Get-Module -Name CockpitImage) {
         $parameter = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'BridgeCliPath' }
         $expression = $parameter.DefaultValue.Extent.Text
         $evaluated = & ([scriptblock]::Create($expression))
-        $expected = 'D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
+        $expected = Join-Path $env:LOCALAPPDATA 'gpttoimage\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
 
         Assert-Equal 0 $parseErrors.Count 'entry script must parse without errors'
-        Assert-Equal $expected $evaluated 'Bridge default must match the current local installation path'
+        Assert-Equal $expected $evaluated 'Bridge default must use the shared LocalAppData installation path'
 
         $accountDirectoryParameter = $ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq 'AccountDirectory' }
         $accountDirectoryExpression = $accountDirectoryParameter.DefaultValue.Extent.Text
@@ -1610,14 +1739,16 @@ if (Get-Module -Name CockpitImage) {
             $backups = @(Get-ChildItem -LiteralPath (Split-Path -Parent $agentsPath) -Filter 'AGENTS.md.gpttoimage-*.bak' -File)
 
             Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'generate-current-account.ps1') -PathType Leaf) 'installed entry script must exist'
+            Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'chat-current-account.ps1') -PathType Leaf) 'installed chat entry script must exist'
+            Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'invoke-pool-mcp.ps1') -PathType Leaf) 'installed MCP pool runner must exist'
+            Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'pool-tool-client.mjs') -PathType Leaf) 'installed MCP pool client must exist'
             Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'CockpitImage.psm1') -PathType Leaf) 'installed module must exist'
             Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'CockpitPool.psm1') -PathType Leaf) 'installed pool module must exist'
             Assert-True $firstContent.Contains($original.TrimEnd()) 'existing Agent instructions must be preserved'
             Assert-Equal 1 ([regex]::Matches($firstContent, [regex]::Escape('<!-- >>> gpttoimage cockpit wrapper >>> -->')).Count) 'one Agent managed block must exist'
             Assert-True $firstContent.Contains((Join-Path $installDir 'generate-current-account.ps1')) 'Agent block must name the installed wrapper'
-            Assert-True $firstContent.Contains('Routing precedence') 'Agent block must state route precedence'
-            Assert-True $firstContent.Contains('instead of `chatgpt_bridge.generate_image`') 'Agent block must disambiguate Cockpit from MCP image generation'
-            Assert-True $firstContent.Contains('explicit MCP chat/health requests') 'Agent block must keep MCP-only tools on the MCP route'
+            Assert-True $firstContent.Contains('same account pool') 'Agent block must explain shared MCP and wrapper account routing'
+            Assert-True $firstContent.Contains('An explicit MCP request may use the MCP tool') 'Agent block must preserve explicit MCP routing'
             Assert-True $firstContent.Contains('PowerShell array of up to eight values') 'Agent block must explain multi-reference array syntax'
             Assert-True $firstContent.Contains('same filesystem root') 'Agent block must explain the local-reference root constraint'
             Assert-True $firstContent.Contains('scans top-level `*.txt` and `*.json` files') 'Agent block must explain non-recursive TXT and JSON pool scanning'

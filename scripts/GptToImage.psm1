@@ -69,18 +69,32 @@ function New-GptToImageManagedBlock {
     param(
         [Parameter(Mandatory)][string]$NodePath,
         [Parameter(Mandatory)][string]$ProxyPath,
-        [Parameter(Mandatory)][string]$CliPath
+        [Parameter(Mandatory)][string]$CliPath,
+        [string]$PoolRunnerPath,
+        [string]$AccountDirectory,
+        [string]$RuntimeRoot
     )
 
     $node = ConvertTo-GptToImageTomlString -Value $NodePath
     $proxy = ConvertTo-GptToImageTomlString -Value $ProxyPath
     $cli = ConvertTo-GptToImageTomlString -Value $CliPath
+    $arguments = @($proxy, '--cli', $cli)
+    if (-not [string]::IsNullOrWhiteSpace($PoolRunnerPath)) {
+        $arguments += @('--pool-runner', (ConvertTo-GptToImageTomlString -Value $PoolRunnerPath))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($AccountDirectory)) {
+        $arguments += @('--account-directory', (ConvertTo-GptToImageTomlString -Value $AccountDirectory))
+    }
+    if (-not [string]::IsNullOrWhiteSpace($RuntimeRoot)) {
+        $arguments += @('--runtime-root', (ConvertTo-GptToImageTomlString -Value $RuntimeRoot))
+    }
+    $tomlArguments = @($arguments | ForEach-Object { '"{0}"' -f $_ }) -join ', '
 
     return @(
         $script:GptToImageBeginMarker
         '[mcp_servers.chatgpt_bridge]'
         "command = `"$node`""
-        "args = [`"$proxy`", `"--cli`", `"$cli`"]"
+        "args = [$tomlArguments]"
         'startup_timeout_sec = 30'
         'tool_timeout_sec = 300'
         $script:GptToImageEndMarker

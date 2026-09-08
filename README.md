@@ -1,49 +1,48 @@
 # gpttoimage
 
-`gpttoimage` 是非官方 Windows 封装，用 [`chatgpt-bridge`](https://github.com/l0z4n0-a1/chatgpt-bridge) 把 ChatGPT 订阅能力接入 Codex。本项目提供两条**独立调用路线**：
+`gpttoimage` 是一个非官方 Windows 适配层，使用 [`chatgpt-bridge`](https://github.com/l0z4n0-a1/chatgpt-bridge) 将 ChatGPT 订阅支持的生图和普通对话能力接入 Codex。
 
-1. **Codex MCP 路线**：在对话中调用 `chatgpt_bridge.generate_image`、`chat` 和 `health`。
-2. **Cockpit 账号池路线**：执行 PowerShell 包装器，每次扫描本地 Cockpit TXT/JSON 池并选择一个空闲账号。
+当前版本使用一套统一的 Cockpit 账号池：
 
-两条路线可以指向同一个 Bridge CLI，但不会共享入口或认证选择逻辑。完整边界见 [架构说明](docs/ARCHITECTURE.md)。
+```text
+Codex → chatgpt_bridge MCP → 动态代理 → Cockpit 账号池 → chatgpt-bridge
+                                  ├─ generate_image
+                                  ├─ chat
+                                  └─ health
 
-## 先选择路线
+PowerShell 独立包装器 ────────────────┘
+```
 
-| 你的需求 | 应使用的路线 | 调用入口 | 账号来源 | 检查命令 | 是否需要重启 Codex |
-| --- | --- | --- | --- | --- | --- |
-| 使用本地 Cockpit 账号池生图 | Cockpit 账号池 | `generate-current-account.ps1` | `D:\CodexTools\codexID\*.txt`、`*.json` | 包装器 `-DryRun` | 增删账号后不需要 |
-| 调用 `chat` 或 `health` | Codex MCP | `chatgpt_bridge.chat` / `health` | `%USERPROFILE%\.codex\auth.json` | `verify.ps1` | MCP 配置变化后需要 |
-| 用户明确要求 `chatgpt_bridge.generate_image` | Codex MCP | `chatgpt_bridge.generate_image` | `%USERPROFILE%\.codex\auth.json` | `verify.ps1` | MCP 配置变化后需要 |
-| 只说“用本地 ChatGPT 订阅生图”，且已安装 Cockpit Agent 规则 | Cockpit 账号池 | `generate-current-account.ps1` | 当前账号池 | 包装器 `-DryRun` | 不需要 |
+MCP 与独立包装器共用账号目录、账号锁和 Bridge 安装。它们不会回退到 `%USERPROFILE%\.codex\auth.json`，失败时也不会静默改用其他服务。
 
-关键规则：
+## 主要能力
 
-- 用户明确指定路线时，以用户选择为准。
-- Cockpit 路线只能执行公开的“一次换号重试”契约；最终失败时不得继续改用 MCP、更多账号或其他生图服务。
-- MCP 路线失败时，也不得静默改用 Cockpit。
-- 调用 `chatgpt_bridge.chat` 时通常不要传 `model`；本项目代理会在每次调用时从当前 Codex 模型目录动态选择。用户明确指定模型时必须原样传递，不能自行换模型重试。
-- `verify.ps1` **只读验证 MCP**；它不修复配置，也不检查 Cockpit 包装器。
-- Cockpit 的 `-DryRun` **只校验参数与账号文件**；它不调用上游，不是端到端连通性测试。
+- `chatgpt_bridge.generate_image`：生成或参考图引导生成 PNG。
+- `chatgpt_bridge.chat`：通过 ChatGPT 订阅执行普通对话，可附加本地文件或 URL。
+- `chatgpt_bridge.health`：检查账号池中所选账号的认证加载或刷新状态。
+- 每次调用重新扫描账号池并选择一个当前空闲账号。
+- 同一账号跨进程串行，不同账号可以并发。
+- 同一生图输出路径跨进程串行，并在持锁后再次拒绝覆盖已有文件。
+- 认证刷新后进行一致性校验并安全写回原 Cockpit 文件。
+- 自动聊天模型只从 Codex 的 OpenAI `models_cache.json` 中选择，不读取第三方 `*-model-catalog.json`。
 
 ## 前置条件
 
-两条路线都需要：
-
-- Windows PowerShell 5.1 或更高版本。
+- Windows PowerShell 5.1。安装器、MCP Runner 和独立包装器均显式使用 `powershell.exe`。
 - Node.js 22 或更高版本。
-- ChatGPT 账户具备相应功能和可用额度。
+- `npm.cmd`。
+- 至少一个包含有效 Cockpit 账号数组的 UTF-8 `.txt` 或 `.json` 文件。
+- 账号本身具备对应的 ChatGPT 功能与可用额度。
 
-MCP 安装还需要 `npm.cmd` 和已登录 Codex 的 `%USERPROFILE%\.codex\auth.json`。Cockpit 路线还需要账号目录中至少一个包含有效账号的 Cockpit JSON 数组 TXT 或 JSON 文件。
+默认账号目录：
 
-```powershell
-node --version
-Get-Command node.exe
-Get-Command npm.cmd
+```text
+D:\CodexTools\codexID
 ```
 
-> 某些 Windows 环境会阻止 `npm.ps1`。本项目显式使用 `npm.cmd`，不需要放宽全局执行策略。
+安装器只扫描该目录第一层的 `*.txt` 和 `*.json`，不会递归子目录。不要把账号文件、Token、邮箱、账号 ID 或临时认证内容提交到 Git。
 
-## 路线 A：安装 Codex MCP
+## 安装
 
 ```powershell
 git clone https://github.com/Deng919/gpttoimage.git
@@ -51,159 +50,167 @@ Set-Location .\gpttoimage
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-`install.ps1` 默认把固定版本 `chatgpt-bridge@0.3.0` 安装到：
+默认位置：
 
-```text
-%LOCALAPPDATA%\gpttoimage\chatgpt-bridge
-```
+| 内容 | 路径 |
+| --- | --- |
+| Bridge 与 MCP 代理 | `%LOCALAPPDATA%\gpttoimage\chatgpt-bridge` |
+| 账号池运行脚本 | `D:\CodexTools\gpttoimage-session` |
+| Cockpit 账号目录 | `D:\CodexTools\codexID` |
+| 按账号隔离的临时认证 | `%LOCALAPPDATA%\gpttoimage\session-runtime` |
+| Codex MCP 配置 | `%USERPROFILE%\.codex\config.toml` |
 
-它会检查环境、安装固定版本、复制本项目的动态 MCP 代理、备份 `%USERPROFILE%\.codex\config.toml`、写入 `chatgpt_bridge` MCP 管理块，并执行 `doctor` 与经代理的真实 MCP 握手。代理只为省略 `model` 的 `chat` 动态选型；`generate_image`、`health` 和显式模型调用保持原路透传。
+安装器会：
 
-只预览目标、不写文件：
+1. 安装固定版本 `chatgpt-bridge@0.3.0`。
+2. 安装 MCP 动态代理和账号池运行脚本。
+3. 扫描并校验账号池，不发起真实生图或对话。
+4. 备份并幂等更新 Codex 的 `chatgpt_bridge` MCP 管理块。
+5. 验证 MCP 初始化及 `generate_image`、`chat`、`health` 工具列表。
+
+仅预览目标，不写入任何文件：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -WhatIf
 ```
 
-自定义安装目录：
+自定义路径：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 `
   -InstallDir "D:\Apps\gpttoimage\chatgpt-bridge" `
+  -PoolInstallDir "D:\Dev\gpttoimage-runtime" `
+  -AccountDirectory "D:\Private\codexID" `
   -CodexHome "$env:USERPROFILE\.codex"
 ```
 
-安装或修改 MCP 配置后，必须完全退出并重启 Codex。
+安装或更新 MCP 配置后，必须完全退出并重新启动 Codex。
 
-## 路线 B：安装 Cockpit 账号池包装器
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps1 -WhatIf
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps1
-```
-
-默认入口：
-
-```text
-D:\CodexTools\gpttoimage-session\generate-current-account.ps1
-```
-
-默认账号目录：
-
-```text
-D:\CodexTools\codexID\*.txt
-D:\CodexTools\codexID\*.json
-```
-
-包装器只扫描目录第一层的 `*.txt` 和 `*.json`，不递归子目录，也不按文件名分配优先级。每个受支持文件必须是 UTF-8 Cockpit JSON 数组，可以包含零个、一个或多个账号对象。格式错误的文件和无效数组项会被跳过；只要池中仍有有效账号就可继续。账号必须具有非空的 `id_token`、`access_token`、`refresh_token`、`account_id` 和 `last_refresh` 字段，但包装器不会打印字段值。
-
-安装器还会备份并幂等更新 `%USERPROFILE%\.codex\AGENTS.md` 的专用管理块，明确把“本地订阅生图”路由到账号池包装器。它不会删除其他 Agent 指令。
-
-只读校验账号文件与参数：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass `
-  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
-  -Prompt "dry-run" `
-  -Out D:\Downloads\gpttoimage-tests\dry-run.png `
-  -DryRun
-```
-
-实际生图：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass `
-  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
-  -Prompt "电影感雨夜重庆街景，湿润路面反射霓虹，无文字无水印" `
-  -Out D:\Downloads\gpttoimage-tests\chongqing-night.png `
-  -Size 1536x1024 `
-  -Quality high
-```
-
-增删或替换目录中的 TXT/JSON 后，下一次调用或等待中的下一次重扫会读取新池，无需重启 Codex。不同账号可以并行；同一账号即使重复出现在多个文件中也会串行。全部账号繁忙时默认排队 600 秒。自动模式首次失败且未产生输出文件时，会换一个账号重试一次；显式指定账号不会换号。包装器不会回退到 `%USERPROFILE%\.codex\auth.json`。
-
-显式限制到一个文件或数组项：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass `
-  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
-  -Prompt "电影感产品摄影，无文字无水印" `
-  -Out D:\Downloads\gpttoimage-tests\explicit-account.png `
-  -AccountFile D:\CodexTools\codexID\accounts.txt `
-  -AccountIndex 2
-```
-
-`-AccountIndex` 从 1 开始，必须与 `-AccountFile` 同时使用。旧 `-CockpitPath` 仍是 `-AccountFile` 的兼容别名。
-
-参考图最多 8 个。多张本地参考图必须用 PowerShell 数组传入，并位于同一文件系统根目录：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -Command `
-  "& 'D:\CodexTools\gpttoimage-session\generate-current-account.ps1' `
-  -Prompt '结合两张参考图的主体与光影' `
-  -Out 'D:\Downloads\generated-images\result.png' `
-  -Reference @('D:\References\subject.png','D:\References\lighting.jpg')"
-```
-
-HTTP(S) URL 和 data URL 不受本地磁盘根目录限制。
-
-## 验证
-
-### 验证 MCP
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
-```
-
-此命令只读验证 `install.ps1` 默认安装位置。如果 MCP 安装在其他目录，必须传入相同的 `-InstallDir`；它不会自动发现或修复另一个位置。
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1 `
-  -InstallDir "D:\Desktop\AI\chatgpt-bridge"
-```
-
-### 验证 Cockpit
-
-使用上一节的 `-DryRun` 检查格式和参数。需要确认真实上游连通性时，执行一次明确的低质量实际生图；Cockpit 路线没有 `health` 工具。
-
-## 更新与卸载边界
-
-更新 MCP 安装：
-
-```powershell
-git pull --ff-only
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-只移除 MCP 管理块：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
-```
-
-同时删除该命令所指向的 MCP 安装目录：
+卸载器只移除 Codex 管理块；加 `-RemoveFiles` 时还会删除 Bridge 安装目录。为避免误删独立包装器或账号数据，它不会删除账号池运行脚本、`codexID` 账号目录和 session runtime：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveFiles
 ```
 
-`uninstall.ps1` **不会**删除 Cockpit 包装器、账号池 TXT/JSON 或 Cockpit Agent 管理块。`install.ps1` 也**不会**安装或更新 Cockpit 包装器。
+只安装或更新独立包装器及 Agent 说明，不修改 MCP 配置：
 
-## 文档入口
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install-cockpit-wrapper.ps1
+```
 
-- [整体架构与路线选择](docs/ARCHITECTURE.md)
-- [调用接口与参数](docs/API.md)
+## MCP 调用
+
+### 生图
+
+`generate_image` 必须提供：
+
+- `prompt`：图片描述。
+- `out`：新 PNG 文件的绝对路径；拒绝覆盖已有文件。
+
+可选参数：`size`、`quality`、`references`。尺寸支持 `1024x1024`、`1024x1536`、`1536x1024` 和 `auto`；参考输入最多 8 个。
+
+```json
+{
+  "prompt": "晨光窗台上的橘猫，柔和电影光，无文字无水印",
+  "out": "D:\\Downloads\\generated-images\\orange-cat.png",
+  "size": "1024x1024",
+  "quality": "low",
+  "references": []
+}
+```
+
+### 对话
+
+```json
+{
+  "prompt": "用三点概括这份说明",
+  "system": "回答简洁",
+  "attachments": []
+}
+```
+
+通常省略 `model`。代理会在每次调用时重新读取 `CODEX_HOME\models_cache.json`，筛选 OpenAI 文本模型并按优先级尝试。只有上游明确返回“该模型不支持当前 ChatGPT 账号”时才换下一个模型；认证、额度、限流和普通错误不会触发模型重试。
+
+若明确传入 `model`，代理会原样使用且不会替换。当前版本不会按照模型权限、订阅等级或剩余额度预先匹配账号。
+
+### 健康检查
+
+```json
+{}
+```
+
+`health` 从账号池选择一个账号，检查认证加载和必要的刷新。它会将认证来源标记为 `codexID_account_pool`，不会返回 Token 或源文件路径，也不能证明生图额度仍然可用。
+
+## 独立包装器
+
+生图：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
+  -Prompt "电影感雨夜重庆街景，无文字无水印" `
+  -Out D:\Downloads\generated-images\chongqing.png `
+  -Quality low
+```
+
+对话包装器接受一个绝对 JSON 请求文件，结构为 `messages` 数组和可选 `model`：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\chat-current-account.ps1 `
+  -RequestPath D:\Downloads\gpttoimage-chat-request.json
+```
+
+包装器默认等待空闲账号最多 600 秒。自动模式首次失败后最多换一个不同账号重试一次；账号池只有一个有效账号时不会等待不存在的第二候选。同时指定 `-AccountFile` 和 `-AccountIndex` 时固定账号且不换号。
+
+## 验证
+
+验证安装、配置、账号池文件和 MCP 握手：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\verify.ps1
+```
+
+只扫描账号池，不发起上游请求：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass `
+  -File D:\CodexTools\gpttoimage-session\generate-current-account.ps1 `
+  -Prompt "dry-run" `
+  -Out D:\Downloads\gpttoimage-dry-run.png `
+  -DryRun
+```
+
+运行仓库测试：
+
+```powershell
+npm test
+```
+
+## 账号选择边界
+
+账号池会跳过无效文件和无效条目，按内部账号身份去重，随机化候选顺序并选择能够获得锁的账号。当前不具备以下能力：
+
+- 按模型权限或任务类型预选账号。
+- 查询或比较账号的实时剩余额度。
+- 按订阅等级设置长期优先级。
+- 对失败账号实施持久冷却或熔断。
+
+因此“自动选择”表示自动选择一个格式有效且当前空闲的账号，并不保证该账号在线可用或拥有指定模型。
+
+## 文档
+
+- [架构说明](docs/ARCHITECTURE.md)
+- [调用接口](docs/API.md)
 - [Windows 故障排查](docs/TROUBLESHOOTING.md)
 - [安全策略](SECURITY.md)
-- [可复制的 Codex 提示词](examples/prompts.md)
+- [可复制提示词](examples/prompts.md)
 
 ## 安全与限制
 
-- 不要把 `auth.json`、Cockpit 导出、运行时认证文件、配置备份、Agent 备份或真实认证内容加入 Git、日志、搜索请求、聊天或问题报告。
-- 不要要求 AI 输出、复制、概述或诊断 token、邮箱、账号 ID、session 或临时认证内容。
-- 该方式依赖 ChatGPT OAuth 和上游行为，可能受到订阅范围、速率限制、地区、账户状态或服务变更影响。
-- 本项目不代表 OpenAI，也不保证网页订阅能力可以永久通过第三方桥接方式使用。
+- 本项目不需要读取 Codex 的 `%USERPROFILE%\.codex\auth.json`。
+- Cockpit 导出、运行时认证、配置备份和真实认证内容不得提交到 Git、日志、搜索请求、聊天或 Issue。
+- 此方案依赖 ChatGPT OAuth 和非官方上游行为，可能受到订阅范围、速率限制、地区、账号状态或服务变更影响。
+- 本项目不代表 OpenAI，也不保证网页或桌面订阅能力可以永久通过第三方 Bridge 使用。
 
-## 上游与许可证
-
-本项目脚本使用 [MIT License](LICENSE)。`chatgpt-bridge` 是 João Gabriel Lozano 维护的独立上游项目，其代码、许可证和责任边界归上游仓库所有：<https://github.com/l0z4n0-a1/chatgpt-bridge>。
+本项目脚本使用 [MIT License](LICENSE)。`chatgpt-bridge` 是 João Gabriel Lozano 维护的独立上游项目，其代码、许可证和责任边界归上游仓库所有。

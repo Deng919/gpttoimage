@@ -391,7 +391,7 @@ function Invoke-CockpitPoolImage {
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds($QueueTimeoutSeconds)
     $exactSelection = $null -ne $AccountIndex
     $requiredAccountKey = if ($exactSelection) { [string]$initialSnapshot.Candidates[0].AccountKey } else { '' }
-    $maximumAttempts = if ($exactSelection) { 1 } else { 2 }
+    $maximumAttempts = if ($exactSelection) { 1 } else { [Math]::Min(2, $initialSnapshot.ValidAccounts) }
     $attemptedKeys = New-Object System.Collections.Generic.List[string]
     $errors = New-Object System.Collections.Generic.List[string]
 
@@ -447,4 +447,112 @@ function Invoke-CockpitPoolImage {
     throw (New-CockpitPoolFailureMessage -Errors @($errors | ForEach-Object { $_ }))
 }
 
-Export-ModuleMember -Function @('Invoke-CockpitPoolImage')
+function New-CockpitPoolChatFailureMessage {
+    param([string[]]$Errors)
+
+    $parts = New-Object System.Collections.Generic.List[string]
+    $number = 0
+    foreach ($errorText in @($Errors)) {
+        $number++
+        $safe = [string]$errorText
+        if ($safe.Length -gt 500) { $safe = $safe.Substring(0, 500) }
+        [void]$parts.Add("attempt ${number}: $safe")
+    }
+    return "Cockpit chat failed after $number attempt(s): $($parts -join ' | ')"
+}
+
+function Invoke-CockpitPoolChat {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Prompt,
+        [string]$System,
+        [string]$Model,
+        [switch]$DryRun,
+        [Parameter(Mandatory)][string]$AccountDirectory,
+        [string]$AccountFile,
+        [Nullable[int]]$AccountIndex,
+        [ValidateRange(1, 86400)][int]$QueueTimeoutSeconds = 600,
+        [Parameter(Mandatory)][string]$RuntimeRoot,
+        [Parameter(Mandatory)][string]$NodePath,
+        [Parameter(Mandatory)][string]$BridgeCliPath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Prompt)) { throw 'Chat prompt must not be empty.' }
+    if (-not [IO.Path]::IsPathRooted($RuntimeRoot)) { throw 'RuntimeRoot must be absolute.' }
+    $snapshotParameters = Get-CockpitPoolSnapshotParameters `
+        -AccountDirectory $AccountDirectory `
+        -AccountFile $AccountFile `
+        -AccountIndex $AccountIndex `
+        -ExcludedAccountKeys @()
+    $initialSnapshot = Get-CockpitPoolSnapshot @snapshotParameters
+
+    if ($DryRun) {
+        return [pscustomobject]@{
+            ok = $true
+            dry_run = $true
+            files_scanned = $initialSnapshot.FilesScanned
+            valid_accounts = $initialSnapshot.ValidAccounts
+            invalid_files = $initialSnapshot.InvalidFiles
+            invalid_entries = $initialSnapshot.InvalidEntries
+            duplicate_accounts = $initialSnapshot.DuplicateAccounts
+        }
+    }
+    if (-not [IO.File]::Exists($NodePath)) { throw 'NodePath was not found.' }
+    if (-not [IO.File]::Exists($BridgeCliPath)) { throw 'BridgeCliPath was not found.' }
+
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds($QueueTimeoutSeconds)
+    $exactSelection = $null -ne $AccountIndex
+    $requiredAccountKey = if ($exactSelection) { [string]$initialSnapshot.Candidates[0].AccountKey } else { '' }
+    $maximumAttempts = if ($exactSelection) { 1 } else { [Math]::Min(2, $initialSnapshot.ValidAccounts) }
+    $attemptedKeys = New-Object System.Collections.Generic.List[string]
+    $errors = New-Object System.Collections.Generic.List[string]
+
+    for ($attempt = 1; $attempt -le $maximumAttempts; $attempt++) {
+        $lease = $null
+        try {
+            try {
+                $lease = Enter-CockpitPoolCandidate `
+                    -AccountDirectory $AccountDirectory `
+                    -AccountFile $AccountFile `
+                    -AccountIndex $AccountIndex `
+                    -RequiredAccountKey $requiredAccountKey `
+                    -ExcludedAccountKeys @($attemptedKeys | ForEach-Object { $_ }) `
+                    -Deadline $deadline
+            }
+            catch {
+                if ($errors.Count -eq 0) { throw }
+                [void]$errors.Add($_.Exception.Message)
+                throw (New-CockpitPoolChatFailureMessage -Errors @($errors | ForEach-Object { $_ }))
+            }
+
+            [void]$attemptedKeys.Add([string]$lease.Candidate.AccountKey)
+            try {
+                $result = Invoke-CockpitSelectedAccountChat `
+                    -Prompt $Prompt `
+                    -System $System `
+                    -Model $Model `
+                    -Candidate $lease.Candidate `
+                    -RuntimeRoot $RuntimeRoot `
+                    -NodePath $NodePath `
+                    -BridgeCliPath $BridgeCliPath
+                $result | Add-Member -NotePropertyName attempts -NotePropertyValue $attempt -Force
+                $result | Add-Member -NotePropertyName retry_used -NotePropertyValue ($attempt -gt 1) -Force
+                $result | Add-Member -NotePropertyName pool_valid_accounts -NotePropertyValue $initialSnapshot.ValidAccounts -Force
+                return $result
+            }
+            catch {
+                [void]$errors.Add($_.Exception.Message)
+                if ($attempt -ge $maximumAttempts) {
+                    throw (New-CockpitPoolChatFailureMessage -Errors @($errors | ForEach-Object { $_ }))
+                }
+            }
+        }
+        finally {
+            if ($null -ne $lease) { Exit-CockpitPoolCandidate -Lease $lease }
+        }
+    }
+
+    throw (New-CockpitPoolChatFailureMessage -Errors @($errors | ForEach-Object { $_ }))
+}
+
+Export-ModuleMember -Function @('Invoke-CockpitPoolImage', 'Invoke-CockpitPoolChat')

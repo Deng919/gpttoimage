@@ -127,6 +127,16 @@ function Assert-CockpitAccount {
     }
 }
 
+function ConvertFrom-CockpitJson {
+    param([Parameter(Mandatory)][string]$Text)
+
+    # PowerShell 7.5 otherwise converts ISO strings to DateTime, unlike Windows PowerShell.
+    if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) {
+        return ConvertFrom-Json -InputObject $Text -DateKind String -ErrorAction Stop
+    }
+    return ConvertFrom-Json -InputObject $Text -ErrorAction Stop
+}
+
 function Read-CockpitDocument {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Path)
@@ -152,7 +162,7 @@ function Read-CockpitDocument {
     }
 
     try {
-        $parsed = $rawText | ConvertFrom-Json -ErrorAction Stop
+        $parsed = ConvertFrom-CockpitJson -Text $rawText
     }
     catch {
         throw 'Cockpit account file must contain valid JSON.'
@@ -349,7 +359,7 @@ function Read-CockpitBridgeAuth {
 
     try {
         $text = (New-Object Text.UTF8Encoding($false, $true)).GetString([IO.File]::ReadAllBytes($Path))
-        $auth = $text | ConvertFrom-Json -ErrorAction Stop
+        $auth = ConvertFrom-CockpitJson -Text $text
     }
     catch {
         throw 'Runtime auth file is not valid JSON after bridge execution.'
@@ -686,6 +696,70 @@ function Get-CockpitAccountMutexName {
     return "Local\gpttoimage-account-$($AccountKey.ToUpperInvariant())"
 }
 
+function Get-CockpitImageOutputMutexName {
+    param([Parameter(Mandatory)][string]$Out)
+
+    if (-not [IO.Path]::IsPathRooted($Out)) {
+        throw 'Out must be an absolute PNG path.'
+    }
+    $normalized = [IO.Path]::GetFullPath($Out).ToUpperInvariant()
+    $hash = Get-CockpitSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($normalized))
+    return "Local\gpttoimage-output-$hash"
+}
+
+function Enter-CockpitImageOutputLease {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Out,
+        [Parameter(Mandatory)][DateTimeOffset]$Deadline
+    )
+
+    $fullOut = [IO.Path]::GetFullPath($Out)
+    $mutex = New-Object Threading.Mutex($false, (Get-CockpitImageOutputMutexName -Out $fullOut))
+    $lockTaken = $false
+    $leaseTransferred = $false
+    try {
+        $remaining = $Deadline - [DateTimeOffset]::UtcNow
+        if ($remaining -gt [TimeSpan]::Zero) {
+            try {
+                $lockTaken = $mutex.WaitOne($remaining)
+            }
+            catch [Threading.AbandonedMutexException] {
+                $lockTaken = $true
+            }
+        }
+        if (-not $lockTaken) {
+            throw 'Timed out waiting for another image request using the same output path.'
+        }
+        if ([IO.File]::Exists($fullOut)) {
+            throw 'Output already exists; use a new PNG path.'
+        }
+        $leaseTransferred = $true
+        return [pscustomobject]@{
+            Mutex = $mutex
+            Path = $fullOut
+        }
+    }
+    finally {
+        if (-not $leaseTransferred) {
+            if ($lockTaken) { $mutex.ReleaseMutex() }
+            $mutex.Dispose()
+        }
+    }
+}
+
+function Exit-CockpitImageOutputLease {
+    param($Lease)
+
+    if ($null -eq $Lease -or $null -eq $Lease.Mutex) { return }
+    try {
+        $Lease.Mutex.ReleaseMutex()
+    }
+    finally {
+        $Lease.Mutex.Dispose()
+    }
+}
+
 function Test-CockpitPathInsideDirectory {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -837,7 +911,9 @@ function Invoke-CockpitSelectedAccountImage {
 
     $selectedRuntime = Join-Path ([IO.Path]::GetFullPath($RuntimeRoot)) ([string]$Candidate.AccountKey).ToUpperInvariant()
     $authPath = $null
+    $outputLease = $null
     try {
+        $outputLease = Enter-CockpitImageOutputLease -Out $Out -Deadline ([DateTimeOffset]::UtcNow.AddMinutes(10))
         Remove-CockpitRuntimeAuthFiles -RuntimeDirectory $selectedRuntime
         $authPath = New-CockpitBridgeAuthFile -Account $Candidate.Account -RuntimeDirectory $selectedRuntime
         $secretValues = @(
@@ -897,6 +973,170 @@ function Invoke-CockpitSelectedAccountImage {
         }
         $result | Add-Member -NotePropertyName auth_update -NotePropertyValue $authUpdate.Status -Force
         return $result
+    }
+    finally {
+        if ($authPath -and [IO.File]::Exists($authPath)) {
+            Remove-CockpitBridgeAuthFile -Path $authPath
+        }
+        if ($null -ne $outputLease) {
+            Exit-CockpitImageOutputLease -Lease $outputLease
+        }
+    }
+}
+
+function Invoke-CockpitBridgeChatProcess {
+    param(
+        [Parameter(Mandatory)][string]$NodePath,
+        [Parameter(Mandatory)][string]$BridgeCliPath,
+        [Parameter(Mandatory)][string]$AuthPath,
+        [Parameter(Mandatory)][string]$Prompt,
+        [string]$System,
+        [string]$Model
+    )
+
+    $arguments = @($BridgeCliPath, 'chat', '-', '--json', '--no-stream')
+    $job = [ordered]@{ prompt = $Prompt }
+    if (-not [string]::IsNullOrWhiteSpace($System)) { $job.system = $System }
+    if (-not [string]::IsNullOrWhiteSpace($Model)) { $job.model = $Model }
+    $stdinJson = ConvertTo-Json -InputObject $job -Depth 6 -Compress
+
+    $startInfo = New-Object Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $NodePath
+    $startInfo.Arguments = (@($arguments | ForEach-Object { ConvertTo-CockpitProcessArgument -Argument $_ }) -join ' ')
+    $startInfo.WorkingDirectory = Get-CockpitBridgeWorkingDirectory -BridgeCliPath $BridgeCliPath -Reference @()
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardInput = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.StandardOutputEncoding = New-Object Text.UTF8Encoding($false)
+    $startInfo.StandardErrorEncoding = New-Object Text.UTF8Encoding($false)
+    [void]$startInfo.EnvironmentVariables
+    $childEnvironment = $startInfo.EnvironmentVariables
+    $currentEnvironment = [Environment]::GetEnvironmentVariables()
+    foreach ($name in $currentEnvironment.Keys) {
+        $childEnvironment.Remove([string]$name)
+        $childEnvironment.Add([string]$name, [string]$currentEnvironment[$name])
+    }
+    $childEnvironment.Remove('CHATGPT_BRIDGE_AUTH_FILE')
+    $childEnvironment.Add('CHATGPT_BRIDGE_AUTH_FILE', $AuthPath)
+
+    $process = New-Object Diagnostics.Process
+    $process.StartInfo = $startInfo
+    try {
+        if (-not $process.Start()) { throw 'Bridge process did not start.' }
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $process.StandardInput.WriteLine($stdinJson)
+        $process.StandardInput.Close()
+        $process.WaitForExit()
+        return [pscustomobject]@{
+            ExitCode = $process.ExitCode
+            Stdout = $stdoutTask.GetAwaiter().GetResult()
+            Stderr = $stderrTask.GetAwaiter().GetResult()
+        }
+    }
+    finally {
+        $process.Dispose()
+    }
+}
+
+function Invoke-CockpitSelectedAccountChat {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Prompt,
+        [string]$System,
+        [string]$Model,
+        [Parameter(Mandatory)]$Candidate,
+        [Parameter(Mandatory)][string]$RuntimeRoot,
+        [Parameter(Mandatory)][string]$NodePath,
+        [Parameter(Mandatory)][string]$BridgeCliPath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Prompt)) { throw 'Chat prompt must not be empty.' }
+    if (-not [IO.Path]::IsPathRooted($RuntimeRoot)) { throw 'RuntimeRoot must be absolute.' }
+    if (-not [IO.File]::Exists($NodePath)) { throw 'NodePath was not found.' }
+    if (-not [IO.File]::Exists($BridgeCliPath)) { throw 'BridgeCliPath was not found.' }
+    foreach ($property in @('Account', 'AccountKey', 'SourcePath', 'OriginalFingerprint')) {
+        if ($Candidate.PSObject.Properties.Name -notcontains $property) {
+            throw 'Selected account candidate is incomplete.'
+        }
+    }
+    if ([string]$Candidate.AccountKey -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'Selected account key is invalid.'
+    }
+    if ([string]$Candidate.OriginalFingerprint -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'Selected account fingerprint is invalid.'
+    }
+    if (-not [IO.Path]::IsPathRooted([string]$Candidate.SourcePath)) {
+        throw 'Selected account source path is invalid.'
+    }
+    [void](Assert-CockpitAccount -Account $Candidate.Account)
+
+    $selectedRuntime = Join-Path ([IO.Path]::GetFullPath($RuntimeRoot)) ([string]$Candidate.AccountKey).ToUpperInvariant()
+    $authPath = $null
+    try {
+        Remove-CockpitRuntimeAuthFiles -RuntimeDirectory $selectedRuntime
+        $authPath = New-CockpitBridgeAuthFile -Account $Candidate.Account -RuntimeDirectory $selectedRuntime
+        $secretValues = @(
+            [string]$Candidate.Account.id_token,
+            [string]$Candidate.Account.access_token,
+            [string]$Candidate.Account.refresh_token,
+            [string]$Candidate.Account.account_id,
+            [string]$Candidate.AccountKey,
+            [string]$Candidate.SourcePath,
+            [string]$selectedRuntime,
+            [string]$authPath
+        )
+        if ($Candidate.Account.PSObject.Properties.Name -contains 'email') {
+            $secretValues += [string]$Candidate.Account.email
+        }
+
+        $processResult = Invoke-CockpitBridgeChatProcess `
+            -NodePath $NodePath `
+            -BridgeCliPath $BridgeCliPath `
+            -AuthPath $authPath `
+            -Prompt $Prompt `
+            -System $System `
+            -Model $Model
+
+        $refreshed = Read-CockpitBridgeAuth -Path $authPath
+        $secretValues += @(
+            [string]$refreshed.id_token,
+            [string]$refreshed.access_token,
+            [string]$refreshed.refresh_token,
+            [string]$refreshed.account_id
+        )
+        $authUpdate = Update-CockpitAccountEntryFromBridgeAuth `
+            -SourcePath ([string]$Candidate.SourcePath) `
+            -AccountKey ([string]$Candidate.AccountKey) `
+            -OriginalFingerprint ([string]$Candidate.OriginalFingerprint) `
+            -BridgeAuthPath $authPath
+
+        if ($processResult.ExitCode -ne 0) {
+            $diagnostic = Protect-CockpitDiagnosticText -Text (($processResult.Stderr + "`n" + $processResult.Stdout).Trim()) -SecretValues $secretValues
+            if ($diagnostic.Length -gt 1000) { $diagnostic = $diagnostic.Substring(0, 1000) }
+            throw "Bridge chat command failed with exit code $($processResult.ExitCode): $diagnostic"
+        }
+
+        try {
+            $lines = @($processResult.Stdout -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($lines.Count -ne 1) { throw 'unexpected line count' }
+            $bridgeResult = $lines[0] | ConvertFrom-Json -ErrorAction Stop
+        }
+        catch {
+            throw 'Bridge chat command returned invalid JSON.'
+        }
+        if ($null -eq $bridgeResult -or -not [bool]$bridgeResult.ok -or $bridgeResult.text -isnot [string]) {
+            throw 'Bridge chat command did not report a successful text response.'
+        }
+        return [pscustomobject]@{
+            ok = $true
+            content = [string]$bridgeResult.text
+            provider = 'chatgpt_bridge'
+            model = [string]$bridgeResult.model
+            auth_update = $authUpdate.Status
+        }
     }
     finally {
         if ($authPath -and [IO.File]::Exists($authPath)) {
@@ -1000,11 +1240,14 @@ Export-ModuleMember -Function @(
     'Get-CockpitJwtAccountId'
     'Assert-CockpitAccount'
     'Assert-CockpitImageArguments'
+    'Enter-CockpitImageOutputLease'
+    'Exit-CockpitImageOutputLease'
     'New-CockpitBridgeAuthFile'
     'Remove-CockpitBridgeAuthFile'
     'Remove-CockpitRuntimeAuthFiles'
     'Update-CockpitAccountEntryFromBridgeAuth'
     'Update-CockpitAccountFromBridgeAuth'
     'Invoke-CockpitSelectedAccountImage'
+    'Invoke-CockpitSelectedAccountChat'
     'Invoke-CockpitImage'
 )

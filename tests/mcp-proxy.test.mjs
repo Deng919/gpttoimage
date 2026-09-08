@@ -6,7 +6,6 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
-  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -24,6 +23,7 @@ import {
 const testDirectory = path.dirname(fileURLToPath(import.meta.url));
 const proxyPath = path.resolve(testDirectory, '..', 'scripts', 'chatgpt-bridge-mcp-proxy.mjs');
 const fakeCliPath = path.resolve(testDirectory, 'fixtures', 'fake-dynamic-mcp.mjs');
+const fakePoolRunnerPath = path.resolve(testDirectory, 'fixtures', 'fake-pool-runner.ps1');
 
 function tempRoot(label) {
   return mkdtempSync(path.join(os.tmpdir(), `gpttoimage-${label}-`));
@@ -51,7 +51,7 @@ function readCapture(pathname) {
   return readFileSync(pathname, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
 }
 
-async function startProxy({ models = [model('working-model', 1)], childFlags = [], cliPath = fakeCliPath } = {}) {
+async function startProxy({ models = [model('gpt-5-working-model', 1)], childFlags = [], cliPath = fakeCliPath } = {}) {
   const root = tempRoot('proxy-process');
   const catalogPath = writeCatalog(root, 'active-model-catalog.json', models);
   const capturePath = path.join(root, 'capture.jsonl');
@@ -59,6 +59,12 @@ async function startProxy({ models = [model('working-model', 1)], childFlags = [
     proxyPath,
     '--cli',
     cliPath,
+    '--pool-runner',
+    fakePoolRunnerPath,
+    '--account-directory',
+    root,
+    '--runtime-root',
+    path.join(root, 'runtime'),
     ...childFlags.map((flag) => `--child-arg=${flag}`),
   ], {
     windowsHide: true,
@@ -135,36 +141,31 @@ test('dynamic catalog filters, deduplicates, and sorts eligible text models', ()
     model('gpt-5.6-terra', 2),
     model('gpt-5.6-sol', 1, { input_modalities: ['text', 'image'] }),
     model('gpt-5.6-sol', 9),
-    model('priority-missing', undefined),
+    model('gpt-5-priority-missing', undefined),
     model('gpt-image-2', 0),
     model('dall-e-3', 0),
     model('codex-auto-review', 0),
-    model('hidden-model', 0, { visibility: 'hide' }),
-    model('non-api', 0, { supported_in_api: false }),
-    model('audio-only', 0, { input_modalities: ['audio'] }),
-    model('modality-unspecified', 3, { input_modalities: undefined }),
+    model('gpt-5-hidden-model', 0, { visibility: 'hide' }),
+    model('gpt-5-non-api', 0, { supported_in_api: false }),
+    model('gpt-5-audio-only', 0, { input_modalities: ['audio'] }),
+    model('gpt-5-modality-unspecified', 3, { input_modalities: undefined }),
+    model('deepseek-v4-flash', 0),
     { ...model('missing-slug', 0), slug: '' },
     null,
   ]);
 
   assert.deepEqual(
     loadDynamicModelCandidates({ GPTTOIMAGE_MODEL_CATALOG: file }),
-    ['gpt-5.6-sol', 'gpt-5.6-terra', 'modality-unspecified', 'priority-missing'],
+    ['gpt-5.6-sol', 'gpt-5.6-terra', 'gpt-5-modality-unspecified', 'gpt-5-priority-missing'],
   );
 });
 
-test('dynamic catalog uses the newest valid catalog under CODEX_HOME', () => {
-  const root = tempRoot('catalog-newest');
-  const oldFile = writeCatalog(root, 'old-model-catalog.json', [model('old-model', 1)]);
-  const currentFile = writeCatalog(root, 'current-model-catalog.json', [model('current-model', 1)]);
-  const malformedFile = path.join(root, 'newest-model-catalog.json');
-  writeFileSync(malformedFile, '{not-json', 'utf8');
-  const now = Date.now() / 1000;
-  utimesSync(oldFile, now - 30, now - 30);
-  utimesSync(currentFile, now - 20, now - 20);
-  utimesSync(malformedFile, now - 10, now - 10);
+test('dynamic catalog reads models_cache and ignores unrelated provider catalogs', () => {
+  const root = tempRoot('catalog-source');
+  writeCatalog(root, 'models_cache.json', [model('gpt-5-current-model', 1)]);
+  writeCatalog(root, 'cc-switch-model-catalog.json', [model('deepseek-v4-flash', 1)]);
 
-  assert.deepEqual(loadDynamicModelCandidates({ CODEX_HOME: root }), ['current-model']);
+  assert.deepEqual(loadDynamicModelCandidates({ CODEX_HOME: root }), ['gpt-5-current-model']);
 });
 
 test('explicit catalog override must be absolute and does not fall back', () => {
@@ -178,7 +179,7 @@ test('explicit catalog override must be absolute and does not fall back', () => 
   writeFileSync(file, Buffer.from([0xff, 0xfe, 0xfd]));
   assert.throws(
     () => loadDynamicModelCandidates({ GPTTOIMAGE_MODEL_CATALOG: file }),
-    /valid Codex model catalog/i,
+    /valid Codex OpenAI model cache/i,
   );
 });
 
@@ -186,13 +187,13 @@ test('missing and ineligible model catalogs fail with path-free safe errors', ()
   const missingRoot = path.join(tempRoot('catalog-missing'), 'absent');
   assert.throws(
     () => loadDynamicModelCandidates({ CODEX_HOME: missingRoot }),
-    (error) => error.message === 'No valid Codex model catalog is available.',
+    (error) => error.message.includes('No valid Codex OpenAI model cache'),
   );
 
   const root = tempRoot('catalog-empty');
   const file = writeCatalog(root, 'empty-model-catalog.json', [
     model('gpt-image-2', 1),
-    model('hidden', 2, { visibility: 'hide' }),
+    model('gpt-5-hidden', 2, { visibility: 'hide' }),
   ]);
   assert.throws(
     () => loadDynamicModelCandidates({ GPTTOIMAGE_MODEL_CATALOG: file }),
@@ -227,20 +228,26 @@ test('tools list rewrite removes stale model default without mutating child resp
           model: { type: 'string', description: 'Defaults to gpt-5.2.' },
         },
       },
-    }, { name: 'health', inputSchema: { type: 'object' } }],
+    }, {
+      name: 'generate_image',
+      description: 'Image',
+      inputSchema: { type: 'object', properties: { out: { type: 'string' } }, required: ['prompt'] },
+    }, { name: 'health', description: 'Health', inputSchema: { type: 'object' } }],
   };
   const rewritten = rewriteToolsList(original);
 
-  assert.match(rewritten.tools[0].inputSchema.properties.model.description, /dynamically selects/i);
+  assert.match(rewritten.tools[0].inputSchema.properties.model.description, /selects an OpenAI text model/i);
   assert.match(rewritten.tools[0].inputSchema.properties.model.description, /used exactly/i);
   assert.doesNotMatch(rewritten.tools[0].inputSchema.properties.model.description, /gpt-5\.2/i);
   assert.equal(original.tools[0].inputSchema.properties.model.description, 'Defaults to gpt-5.2.');
-  assert.deepEqual(rewritten.tools[1], original.tools[1]);
+  assert.deepEqual(rewritten.tools[1].inputSchema.required, ['prompt', 'out']);
+  assert.deepEqual(original.tools[1].inputSchema.required, ['prompt']);
+  assert.match(rewritten.tools[2].description, /Cockpit pool/i);
 });
 
 test('automatic chat retries only unsupported candidates and preserves arguments', async (t) => {
   const client = await startProxy({
-    models: [model('unsupported-first', 1), model('working-second', 2)],
+    models: [model('gpt-5-unsupported-first', 1), model('gpt-5-working-second', 2)],
   });
   t.after(() => client.close());
   const message = await client.request('tools/call', {
@@ -253,19 +260,19 @@ test('automatic chat retries only unsupported candidates and preserves arguments
     },
   });
   const payload = JSON.parse(message.result.content[0].text);
-  assert.equal(payload.model, 'working-second');
+  assert.equal(payload.model, 'gpt-5-working-second');
   assert.deepEqual(payload.args, {
     prompt: 'hello',
     system: 'brief',
     attachments: ['note.md'],
     future: 7,
-    model: 'working-second',
+    model: 'gpt-5-working-second',
   });
-  assert.deepEqual(client.calls().map((call) => call.args.model), ['unsupported-first', 'working-second']);
+  assert.deepEqual(client.calls().map((call) => call.args.model), ['gpt-5-unsupported-first', 'gpt-5-working-second']);
 });
 
 test('explicit model is forwarded exactly and never retried', async (t) => {
-  const client = await startProxy({ models: [model('working-auto', 1)] });
+  const client = await startProxy({ models: [model('gpt-5-working-auto', 1)] });
   t.after(() => client.close());
   const message = await client.request('tools/call', {
     name: 'chat',
@@ -277,7 +284,7 @@ test('explicit model is forwarded exactly and never retried', async (t) => {
 });
 
 test('ordinary automatic chat errors do not retry', async (t) => {
-  const client = await startProxy({ models: [model('auth-error', 1), model('working-second', 2)] });
+  const client = await startProxy({ models: [model('gpt-5-auth-error', 1), model('gpt-5-working-second', 2)] });
   t.after(() => client.close());
   const message = await client.request('tools/call', {
     name: 'chat',
@@ -285,12 +292,12 @@ test('ordinary automatic chat errors do not retry', async (t) => {
   });
   assert.equal(message.result.isError, true);
   assert.match(message.result.content[0].text, /AUTH_MISSING/);
-  assert.deepEqual(client.calls().map((call) => call.args.model), ['auth-error']);
+  assert.deepEqual(client.calls().map((call) => call.args.model), ['gpt-5-auth-error']);
 });
 
 test('all unsupported automatic candidates produce one safe exhausted result', async (t) => {
   const client = await startProxy({
-    models: [model('unsupported-first', 1), model('unsupported-second', 2)],
+    models: [model('gpt-5-unsupported-first', 1), model('gpt-5-unsupported-second', 2)],
   });
   t.after(() => client.close());
   const message = await client.request('tools/call', {
@@ -299,7 +306,7 @@ test('all unsupported automatic candidates produce one safe exhausted result', a
   });
   assert.equal(message.result.isError, true);
   assert.equal(message.result.content[0].text, 'No dynamically selected chat model was accepted (2 candidate(s) were rejected as unsupported).');
-  assert.deepEqual(client.calls().map((call) => call.args.model), ['unsupported-first', 'unsupported-second']);
+  assert.deepEqual(client.calls().map((call) => call.args.model), ['gpt-5-unsupported-first', 'gpt-5-unsupported-second']);
 });
 
 test('explicit model bypasses a broken automatic model catalog', async (t) => {
@@ -315,23 +322,25 @@ test('explicit model bypasses a broken automatic model catalog', async (t) => {
 });
 
 test('catalog is re-read before every automatic chat call', async (t) => {
-  const client = await startProxy({ models: [model('first-model', 1)] });
+  const client = await startProxy({ models: [model('gpt-5-first-model', 1)] });
   t.after(() => client.close());
   const first = await client.request('tools/call', { name: 'chat', arguments: { prompt: 'first' } });
-  writeFileSync(client.catalogPath, JSON.stringify({ models: [model('second-model', 1)] }), 'utf8');
+  writeFileSync(client.catalogPath, JSON.stringify({ models: [model('gpt-5-second-model', 1)] }), 'utf8');
   const second = await client.request('tools/call', { name: 'chat', arguments: { prompt: 'second' } });
-  assert.equal(JSON.parse(first.result.content[0].text).model, 'first-model');
-  assert.equal(JSON.parse(second.result.content[0].text).model, 'second-model');
+  assert.equal(JSON.parse(first.result.content[0].text).model, 'gpt-5-first-model');
+  assert.equal(JSON.parse(second.result.content[0].text).model, 'gpt-5-second-model');
 });
 
-test('tools list is rewritten while health and image calls pass through', async (t) => {
+test('tools list is rewritten while health and image calls use the account pool', async (t) => {
   const client = await startProxy();
   t.after(() => client.close());
   const listed = await client.request('tools/list');
   const chat = listed.result.tools.find((tool) => tool.name === 'chat');
-  assert.match(chat.inputSchema.properties.model.description, /dynamically selects/i);
+  assert.match(chat.inputSchema.properties.model.description, /selects an OpenAI text model/i);
   assert.match(chat.inputSchema.properties.model.description, /used exactly/i);
   assert.doesNotMatch(chat.inputSchema.properties.model.description, /gpt-5\.2/i);
+  const imageTool = listed.result.tools.find((tool) => tool.name === 'generate_image');
+  assert.equal(imageTool.inputSchema.required.includes('out'), true);
 
   const health = await client.request('tools/call', { name: 'health', arguments: { probe: 1 } });
   const image = await client.request('tools/call', { name: 'generate_image', arguments: { prompt: 'fox', future: true } });
@@ -345,13 +354,13 @@ test('missing automatic catalog fails safely without calling child chat', async 
   writeFileSync(client.catalogPath, '{broken-json', 'utf8');
   const message = await client.request('tools/call', { name: 'chat', arguments: { prompt: 'hello' } });
   assert.equal(message.result.isError, true);
-  assert.match(message.result.content[0].text, /model catalog/i);
+  assert.match(message.result.content[0].text, /model cache/i);
   assert.equal(client.calls().length, 0);
   assert.doesNotMatch(message.result.content[0].text, /proxy-process|\.json/i);
 });
 
 test('concurrent requests preserve numeric and string client IDs out of order', async (t) => {
-  const client = await startProxy({ models: [model('working-model', 1)] });
+  const client = await startProxy({ models: [model('gpt-5-working-model', 1)] });
   t.after(() => client.close());
   const slow = client.request('tools/call', { name: 'chat', arguments: { prompt: 'slow request' } }, 'slow-id');
   const fast = client.request('tools/call', { name: 'chat', arguments: { prompt: 'fast request' } }, 42);
@@ -391,9 +400,9 @@ test('Bridge CLI paths with spaces and non-ASCII characters are supported', asyn
 });
 
 test('child exit rejects a pending client request with a generic protocol error', async (t) => {
-  const client = await startProxy({ childFlags: ['--exit-on-call'] });
+  const client = await startProxy({ childFlags: ['--exit-on-list'] });
   t.after(() => client.close());
-  const message = await client.request('tools/call', { name: 'health', arguments: {} });
+  const message = await client.request('tools/list');
   assert.equal(message.error.code, -32000);
   assert.match(message.error.message, /Bridge MCP process exited unexpectedly/);
 });

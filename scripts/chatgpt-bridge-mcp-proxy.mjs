@@ -1,8 +1,6 @@
 import {
   existsSync,
   readFileSync,
-  readdirSync,
-  statSync,
 } from 'node:fs';
 import { spawn } from 'node:child_process';
 import os from 'node:os';
@@ -10,7 +8,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
-const MODEL_DESCRIPTION = 'Optional upstream model id. When omitted, gpttoimage dynamically selects a current eligible Codex text model. An explicitly supplied model is used exactly and is never replaced.';
+const MODEL_DESCRIPTION = 'Optional upstream model id. When omitted, gpttoimage selects an OpenAI text model from Codex models_cache.json (or GPTTOIMAGE_MODEL_CATALOG). Unrelated provider catalogs are ignored. An explicitly supplied model is used exactly and is never replaced.';
 
 function compareOrdinal(left, right) {
   if (left < right) return -1;
@@ -26,7 +24,6 @@ function readCatalog(pathname) {
     if (!document || typeof document !== 'object' || !Array.isArray(document.models)) return null;
     return {
       path: pathname,
-      mtimeMs: statSync(pathname).mtimeMs,
       models: document.models,
     };
   } catch {
@@ -41,27 +38,22 @@ function resolveCatalogs(env) {
       throw new Error('Model catalog override must be an absolute path.');
     }
     const catalog = readCatalog(override);
-    if (!catalog) throw new Error('No valid Codex model catalog is available.');
+    if (!catalog) throw new Error('No valid Codex OpenAI model cache is available.');
     return [catalog];
   }
 
   const codexHome = env.CODEX_HOME
     || path.join(env.USERPROFILE || os.homedir(), '.codex');
-  let entries;
-  try {
-    entries = readdirSync(codexHome, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  return entries
-    .filter((entry) => entry.isFile() && entry.name.endsWith('-model-catalog.json'))
-    .map((entry) => readCatalog(path.join(codexHome, entry.name)))
-    .filter(Boolean);
+  // Provider-specific *-model-catalog.json files are not ChatGPT model discovery.
+  const catalog = readCatalog(path.join(codexHome, 'models_cache.json'));
+  return catalog ? [catalog] : [];
 }
 
 function isEligibleTextModel(entry) {
   if (!entry || typeof entry !== 'object') return false;
   if (typeof entry.slug !== 'string' || entry.slug.trim() === '') return false;
+  // A text/API flag alone says nothing about the serving provider.
+  if (!/^(?:gpt-\d|o\d)/.test(entry.slug)) return false;
   if (entry.visibility !== 'list' || entry.supported_in_api !== true) return false;
   if (Object.hasOwn(entry, 'input_modalities')) {
     if (!Array.isArray(entry.input_modalities) || !entry.input_modalities.includes('text')) return false;
@@ -80,9 +72,8 @@ function compareModelPriority(left, right) {
 export function loadDynamicModelCandidates(env = process.env) {
   const catalogs = resolveCatalogs(env);
   if (catalogs.length === 0) {
-    throw new Error('No valid Codex model catalog is available.');
+    throw new Error('No valid Codex OpenAI model cache (models_cache.json) is available. Refresh it by signing into Codex with ChatGPT, or explicitly specify a supported model.');
   }
-  catalogs.sort((left, right) => right.mtimeMs - left.mtimeMs || compareOrdinal(left.path, right.path));
 
   const seen = new Set();
   const candidates = catalogs[0].models
@@ -115,11 +106,71 @@ export function rewriteToolsList(result) {
   const chat = clone?.tools?.find((tool) => tool?.name === 'chat');
   const model = chat?.inputSchema?.properties?.model;
   if (model) model.description = MODEL_DESCRIPTION;
+  for (const tool of clone?.tools ?? []) {
+    const poolNote = 'Uses a freshly selected account from the configured Cockpit account pool for each call.';
+    tool.description = `${tool.description || ''} ${poolNote}`.trim();
+    if (tool.name === 'generate_image') {
+      tool.inputSchema ??= { type: 'object', properties: {} };
+      tool.inputSchema.properties ??= {};
+      tool.inputSchema.properties.out ??= { type: 'string' };
+      tool.inputSchema.required = [...new Set([...(tool.inputSchema.required ?? []), 'out'])];
+      tool.inputSchema.properties.out.description = 'Required absolute path for a new PNG file. Existing files are not overwritten.';
+    }
+    if (tool.name === 'health') {
+      tool.description = 'Check credential loading/refresh for an account selected from the configured Cockpit pool. Does not generate an image or verify image quota.';
+    }
+  }
   return clone;
 }
 
-function parseArguments(argv) {
+export function callPoolTool(cli, request, env = process.env, {
+  poolRunnerPath,
+  accountDirectory,
+  runtimeRoot,
+} = {}) {
+  return new Promise((resolve) => {
+    const powershell = path.join(env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const argumentsList = [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', poolRunnerPath,
+      '-BridgeCliPath', cli,
+      '-NodePath', process.execPath,
+      '-AccountDirectory', accountDirectory,
+      '-RuntimeRoot', runtimeRoot,
+    ];
+    const worker = spawn(powershell, argumentsList, {
+      windowsHide: true,
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env,
+    });
+    let stdout = '';
+    const failure = {
+      isError: true,
+      content: [{ type: 'text', text: 'Account pool worker failed. No fallback login was used.' }],
+    };
+    worker.stdout.setEncoding('utf8');
+    worker.stdout.on('data', (chunk) => { stdout += chunk; });
+    worker.stderr.resume();
+    worker.stdin.on('error', () => {});
+    worker.on('error', () => resolve(failure));
+    worker.on('close', (code) => {
+      try {
+        resolve(code === 0 ? JSON.parse(stdout.trim()) : failure);
+      } catch {
+        resolve(failure);
+      }
+    });
+    worker.stdin.end(JSON.stringify(request.params));
+  });
+}
+
+function parseArguments(argv, env = process.env) {
   let cli = '';
+  let poolRunnerPath = env.GPTTOIMAGE_POOL_RUNNER || '';
+  let accountDirectory = env.GPTTOIMAGE_ACCOUNT_DIRECTORY || 'D:\\CodexTools\\codexID';
+  let runtimeRoot = env.GPTTOIMAGE_RUNTIME_ROOT
+    || path.join(env.LOCALAPPDATA || path.join(env.USERPROFILE || os.homedir(), 'AppData', 'Local'), 'gpttoimage', 'session-runtime');
   const childArgs = [];
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -128,6 +179,21 @@ function parseArguments(argv) {
       index += 1;
     } else if (argument.startsWith('--cli=')) {
       cli = argument.slice('--cli='.length);
+    } else if (argument === '--pool-runner') {
+      poolRunnerPath = argv[index + 1] || '';
+      index += 1;
+    } else if (argument.startsWith('--pool-runner=')) {
+      poolRunnerPath = argument.slice('--pool-runner='.length);
+    } else if (argument === '--account-directory') {
+      accountDirectory = argv[index + 1] || '';
+      index += 1;
+    } else if (argument.startsWith('--account-directory=')) {
+      accountDirectory = argument.slice('--account-directory='.length);
+    } else if (argument === '--runtime-root') {
+      runtimeRoot = argv[index + 1] || '';
+      index += 1;
+    } else if (argument.startsWith('--runtime-root=')) {
+      runtimeRoot = argument.slice('--runtime-root='.length);
     } else if (argument.startsWith('--child-arg=')) {
       childArgs.push(argument.slice('--child-arg='.length));
     } else {
@@ -137,7 +203,12 @@ function parseArguments(argv) {
   if (!cli) throw new Error('Missing required --cli argument.');
   if (!path.isAbsolute(cli)) throw new Error('Bridge CLI path must be absolute.');
   if (!existsSync(cli)) throw new Error('Bridge CLI was not found.');
-  return { cli, childArgs };
+  if (!poolRunnerPath) throw new Error('Missing required --pool-runner argument.');
+  if (!path.isAbsolute(poolRunnerPath)) throw new Error('Account pool runner path must be absolute.');
+  if (!existsSync(poolRunnerPath)) throw new Error('Account pool runner was not found.');
+  if (!path.isAbsolute(accountDirectory)) throw new Error('Account directory must be absolute.');
+  if (!path.isAbsolute(runtimeRoot)) throw new Error('Runtime root must be absolute.');
+  return { cli, childArgs, poolRunnerPath, accountDirectory, runtimeRoot };
 }
 
 function withModel(message, model) {
@@ -181,6 +252,8 @@ export function startMcpProxy({
   input = process.stdin,
   output = process.stdout,
   errorOutput = process.stderr,
+  poolRunner = callPoolTool,
+  poolOptions,
 } = {}) {
   const child = spawn(process.execPath, [cli, ...childArgs, 'mcp'], {
     windowsHide: true,
@@ -201,6 +274,21 @@ export function startMcpProxy({
   function sendContext(context, request) {
     const childId = `gpttoimage-${nextChildId++}`;
     pending.set(childId, context);
+    if (request.method === 'tools/call') {
+      Promise.resolve(poolRunner(cli, request, env, poolOptions)).then((result) => {
+        handleChildMessage({ jsonrpc: '2.0', id: childId, result });
+      }).catch(() => {
+        handleChildMessage({
+          jsonrpc: '2.0',
+          id: childId,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: 'Account pool dispatch failed.' }],
+          },
+        });
+      });
+      return;
+    }
     child.stdin.write(`${JSON.stringify({ ...request, id: childId })}\n`);
   }
 
@@ -277,6 +365,15 @@ export function startMcpProxy({
     if (context.method === 'tools/list' && message.result) {
       message.result = rewriteToolsList(message.result);
     }
+    if (context.candidates && message.result && !message.result.isError) {
+      message.result._meta = {
+        ...message.result._meta,
+        gpttoimage: {
+          selected_model: context.candidates[context.candidateIndex],
+          selection: 'codex_openai_model_cache',
+        },
+      };
+    }
     writeClient({ ...message, id: context.originalId });
   }
 
@@ -350,6 +447,11 @@ function main() {
     startMcpProxy({
       cli: options.cli,
       childArgs: options.childArgs,
+      poolOptions: {
+        poolRunnerPath: options.poolRunnerPath,
+        accountDirectory: options.accountDirectory,
+        runtimeRoot: options.runtimeRoot,
+      },
     });
   } catch (error) {
     process.stderr.write(`gpttoimage MCP proxy: ${error instanceof Error ? error.message : String(error)}\n`);

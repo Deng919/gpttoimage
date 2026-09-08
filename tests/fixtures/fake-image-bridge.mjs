@@ -25,8 +25,8 @@ function readStdin() {
 }
 
 const args = process.argv.slice(2);
-if (args[0] !== 'image' || args[1] !== '-') {
-  process.stderr.write(JSON.stringify({ ok: false, error: 'expected image prompt on stdin' }) + '\n');
+if (!['image', 'chat'].includes(args[0]) || args[1] !== '-') {
+  process.stderr.write(JSON.stringify({ ok: false, error: 'expected image or chat input on stdin' }) + '\n');
   process.exit(2);
 }
 
@@ -46,6 +46,26 @@ const auth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
 const mode = process.env.FAKE_BRIDGE_MODE || 'success';
 const delay = Number.parseInt(process.env.FAKE_BRIDGE_DELAY_MS || '0', 10);
 if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+
+if (args[0] === 'chat') {
+  const request = JSON.parse(prompt);
+  const capturePayload = {
+    request,
+    auth_file_was_present: true,
+    test_account_id: auth.tokens.account_id,
+    working_directory: process.cwd(),
+  };
+  if (process.env.FAKE_BRIDGE_CAPTURE) {
+    fs.mkdirSync(path.dirname(process.env.FAKE_BRIDGE_CAPTURE), { recursive: true });
+    fs.writeFileSync(process.env.FAKE_BRIDGE_CAPTURE, JSON.stringify(capturePayload, null, 2) + '\n', 'utf8');
+  }
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    text: `fake response: ${request.prompt}`,
+    model: request.model || 'fake-default-model',
+  }) + '\n');
+  process.exit(0);
+}
 
 if (mode === 'rotate-fail') {
   auth.tokens.refresh_token = 'fake-process-rotated-refresh';

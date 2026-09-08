@@ -32,15 +32,15 @@ function New-CockpitAgentBlock {
 
     return @(
         $beginMarker
-        '## Local Cockpit Account Image Generation'
+        '## Local Cockpit Account Pool'
         ''
-        'This machine has a per-invocation Cockpit account wrapper for ChatGPT subscription/web-backed image generation.'
+        'This machine has a per-invocation Cockpit account pool for ChatGPT subscription/web-backed image generation and chat.'
         ('- Wrapper: `{0}`' -f $WrapperPath)
         '- Account source: `D:\CodexTools\codexID`; the wrapper scans top-level `*.txt` and `*.json` files without recursing into subdirectories.'
         '- Each TXT or JSON file is a Cockpit JSON array and may contain multiple accounts per file. Invalid files or entries are skipped when other valid accounts remain.'
         '- Different accounts may run concurrently. The same account remains serialized even if it appears in more than one file.'
-        '- Routing precedence: for image generation with the local ChatGPT subscription, current Cockpit account, or a user-specified account, use this wrapper instead of `chatgpt_bridge.generate_image`.'
-        '- Keep `chatgpt_bridge.chat` and `chatgpt_bridge.health` for explicit MCP chat/health requests. If the user explicitly requests MCP image generation, follow that request.'
+        '- `chatgpt_bridge.generate_image`, `chatgpt_bridge.chat`, and `chatgpt_bridge.health` use this same account pool when the unified MCP installer is active.'
+        '- For local-subscription image generation without an explicit MCP request, use this wrapper. An explicit MCP request may use the MCP tool; both routes select from the same pool.'
         '- For `chatgpt_bridge.chat`, normally omit `model`; the installed MCP proxy dynamically selects a current eligible Codex text model for every call.'
         '- If the user explicitly supplies `model`, pass it exactly. The proxy will not replace it, and the agent must not add its own model fallback loop.'
         '- For image generation through the local ChatGPT subscription, call the wrapper with `powershell -NoProfile -ExecutionPolicy Bypass -File <wrapper> -Prompt <text> -Out <absolute PNG>`, plus optional `-Size` and `-Quality`.'
@@ -92,20 +92,32 @@ Assert-InstallerSafeDirectory -Path $resolvedInstallDir
 $sourceModule = Join-Path $PSScriptRoot 'scripts\CockpitImage.psm1'
 $sourcePoolModule = Join-Path $PSScriptRoot 'scripts\CockpitPool.psm1'
 $sourceEntry = Join-Path $PSScriptRoot 'scripts\Invoke-CockpitImage.ps1'
+$sourceChatEntry = Join-Path $PSScriptRoot 'scripts\Invoke-CockpitChat.ps1'
+$sourceMcpEntry = Join-Path $PSScriptRoot 'scripts\Invoke-PoolMcp.ps1'
+$sourceMcpClient = Join-Path $PSScriptRoot 'scripts\pool-tool-client.mjs'
 if (-not [IO.File]::Exists($sourceModule) -or
     -not [IO.File]::Exists($sourcePoolModule) -or
-    -not [IO.File]::Exists($sourceEntry)) {
+    -not [IO.File]::Exists($sourceEntry) -or
+    -not [IO.File]::Exists($sourceChatEntry) -or
+    -not [IO.File]::Exists($sourceMcpEntry) -or
+    -not [IO.File]::Exists($sourceMcpClient)) {
     throw 'Cockpit wrapper source files are missing from this repository.'
 }
 
 $installedModule = Join-Path $resolvedInstallDir 'CockpitImage.psm1'
 $installedPoolModule = Join-Path $resolvedInstallDir 'CockpitPool.psm1'
 $installedEntry = Join-Path $resolvedInstallDir 'generate-current-account.ps1'
+$installedChatEntry = Join-Path $resolvedInstallDir 'chat-current-account.ps1'
+$installedMcpEntry = Join-Path $resolvedInstallDir 'invoke-pool-mcp.ps1'
+$installedMcpClient = Join-Path $resolvedInstallDir 'pool-tool-client.mjs'
 if ($PSCmdlet.ShouldProcess($resolvedInstallDir, 'Install Cockpit account image wrapper')) {
     [void][IO.Directory]::CreateDirectory($resolvedInstallDir)
     Copy-Item -LiteralPath $sourceModule -Destination $installedModule -Force -ErrorAction Stop
     Copy-Item -LiteralPath $sourcePoolModule -Destination $installedPoolModule -Force -ErrorAction Stop
     Copy-Item -LiteralPath $sourceEntry -Destination $installedEntry -Force -ErrorAction Stop
+    Copy-Item -LiteralPath $sourceChatEntry -Destination $installedChatEntry -Force -ErrorAction Stop
+    Copy-Item -LiteralPath $sourceMcpEntry -Destination $installedMcpEntry -Force -ErrorAction Stop
+    Copy-Item -LiteralPath $sourceMcpClient -Destination $installedMcpClient -Force -ErrorAction Stop
 }
 
 $existingAgentsText = ''
@@ -137,6 +149,8 @@ if ($updatedAgentsText -cne $existingAgentsText -and $PSCmdlet.ShouldProcess($re
 }
 
 Write-Host "Installed wrapper: $installedEntry"
+Write-Host "Installed chat wrapper: $installedChatEntry"
+Write-Host "Installed MCP pool runner: $installedMcpEntry"
 Write-Host "Installed module: $installedModule"
 Write-Host "Installed pool module: $installedPoolModule"
 Write-Host "Agent instructions: $resolvedAgentsPath"

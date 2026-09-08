@@ -1,8 +1,8 @@
 {
   "name": "gpttoimage",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "Windows adapters for Codex MCP and per-invocation Cockpit account image generation",
+  "description": "Windows adapter routing Codex MCP image and chat tools through a Cockpit account pool",
   "license": "MIT",
   "scripts": {
     "test": "node --test ./tests/mcp-proxy.test.mjs && powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-tests.ps1 && powershell -NoProfile -ExecutionPolicy Bypass -File ./tests/run-cockpit-tests.ps1",

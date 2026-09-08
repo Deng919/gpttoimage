@@ -45,6 +45,20 @@ function Assert-Throws {
     }
 }
 
+function Get-TestFileHash {
+    param([Parameter(Mandatory)][string]$Path)
+
+    $stream = [IO.File]::OpenRead($Path)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+    }
+    finally {
+        $sha256.Dispose()
+        $stream.Dispose()
+    }
+}
+
 function Invoke-Test {
     param(
         [Parameter(Mandatory, Position = 0)][string]$Name,
@@ -404,7 +418,9 @@ exit /b 0
         $env:GPTTOIMAGE_FAKE_MCP_MODE = ''
         $node = Resolve-GptToImageExecutable -Name 'node.exe'
         $installer = Join-Path $repoRoot 'install.ps1'
-        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-InstallDir', $installDir, '-CodexHome', $codexHome, '-NodePath', $node, '-NpmPath', $fakeNpm, '-SkipDoctor')
+        $accountDirectory = Join-Path $root 'accounts'
+        $runtimeRoot = Join-Path $root 'session-runtime'
+        $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-InstallDir', $installDir, '-AccountDirectory', $accountDirectory, '-RuntimeRoot', $runtimeRoot, '-CodexHome', $codexHome, '-NodePath', $node, '-NpmPath', $fakeNpm, '-SkipDoctor')
 
         $firstOutput = & powershell @arguments 2>&1 | Out-String
         Assert-Equal 0 $LASTEXITCODE 'first isolated install must succeed'
@@ -415,6 +431,14 @@ exit /b 0
         Assert-True (Test-Path -LiteralPath $installedProxy -PathType Leaf) 'installer must copy the MCP proxy into the runtime'
         Assert-True ($firstConfig.Contains($installedProxy.Replace('\', '\\'))) 'managed config must launch the installed proxy'
         Assert-True ($firstConfig.Contains('"--cli"')) 'managed config must pass the upstream CLI to the proxy'
+        $poolDir = Join-Path $installDir 'account-pool'
+        Assert-True ($firstConfig.Contains('"--pool-runner"')) 'managed config must pass the account-pool runner to the proxy'
+        Assert-True ($firstConfig.Contains((Join-Path $poolDir 'invoke-pool-mcp.ps1').Replace('\', '\\'))) 'managed config must name the installed account-pool runner'
+        Assert-True ($firstConfig.Contains($accountDirectory.Replace('\', '\\'))) 'managed config must name the configured account directory'
+        Assert-True (Test-Path -LiteralPath (Join-Path $poolDir 'generate-current-account.ps1') -PathType Leaf) 'installer must copy the image wrapper'
+        Assert-True (Test-Path -LiteralPath (Join-Path $poolDir 'chat-current-account.ps1') -PathType Leaf) 'installer must copy the chat wrapper'
+        Assert-True (Test-Path -LiteralPath (Join-Path $poolDir 'invoke-pool-mcp.ps1') -PathType Leaf) 'installer must copy the MCP pool runner'
+        Assert-True (Test-Path -LiteralPath (Join-Path $poolDir 'pool-tool-client.mjs') -PathType Leaf) 'installer must copy the MCP pool client'
         $runtimeManifest = [IO.File]::ReadAllText((Join-Path $installDir 'package.json'), [Text.Encoding]::UTF8) | ConvertFrom-Json
         Assert-Equal '0.3.0' $runtimeManifest.dependencies.'chatgpt-bridge' 'installer must pin default bridge version'
 
@@ -505,28 +529,50 @@ Invoke-Test 'Verifier is read-only and detects broken installations' {
         $configPath = Join-Path $codexHome 'config.toml'
         $cliPath = Join-Path $installDir 'node_modules\chatgpt-bridge\dist\cli.js'
         $proxyPath = Join-Path $installDir 'gpttoimage-mcp-proxy.mjs'
+        $poolDir = Join-Path $installDir 'account-pool'
+        $poolRunnerPath = Join-Path $poolDir 'invoke-pool-mcp.ps1'
+        $runtimeRoot = Join-Path $root 'session-runtime'
+        $accountDirectory = Join-Path $root 'accounts'
         [IO.Directory]::CreateDirectory((Split-Path -Parent $cliPath)) | Out-Null
         [IO.Directory]::CreateDirectory($codexHome) | Out-Null
+        [IO.Directory]::CreateDirectory($poolDir) | Out-Null
         Copy-Item -LiteralPath (Join-Path $repoRoot 'tests\fixtures\fake-mcp.mjs') -Destination $cliPath
         Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\chatgpt-bridge-mcp-proxy.mjs') -Destination $proxyPath
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\Invoke-PoolMcp.ps1') -Destination $poolRunnerPath
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\Invoke-CockpitImage.ps1') -Destination (Join-Path $poolDir 'generate-current-account.ps1')
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\Invoke-CockpitChat.ps1') -Destination (Join-Path $poolDir 'chat-current-account.ps1')
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\pool-tool-client.mjs') -Destination (Join-Path $poolDir 'pool-tool-client.mjs')
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\CockpitImage.psm1') -Destination (Join-Path $poolDir 'CockpitImage.psm1')
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\CockpitPool.psm1') -Destination (Join-Path $poolDir 'CockpitPool.psm1')
         Write-GptToImageUtf8NoBom -Path (Join-Path $installDir 'package.json') -Content ((New-GptToImageBridgeManifest -Version '0.3.0') + "`n")
         $node = Resolve-GptToImageExecutable -Name 'node.exe'
-        $block = New-GptToImageManagedBlock -NodePath $node -ProxyPath $proxyPath -CliPath $cliPath
+        $block = New-GptToImageManagedBlock -NodePath $node -ProxyPath $proxyPath -CliPath $cliPath -PoolRunnerPath $poolRunnerPath -AccountDirectory $accountDirectory -RuntimeRoot $runtimeRoot
         Write-GptToImageUtf8NoBom -Path $configPath -Content ("[features]`nnode_repl = true`n`n$block`n")
-        $beforeHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
+        $beforeHash = Get-TestFileHash -Path $configPath
         $beforeWrite = (Get-Item -LiteralPath $configPath).LastWriteTimeUtc
         $verifier = Join-Path $repoRoot 'verify.ps1'
 
-        $output = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
+        $output = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -AccountDirectory $accountDirectory -RuntimeRoot $runtimeRoot -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
         Assert-Equal 0 $LASTEXITCODE 'valid isolated installation must verify'
         Assert-True ($output.Contains('generate_image')) 'verification output must show MCP tools'
-        Assert-Equal $beforeHash (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash 'verification must not change config bytes'
+        Assert-Equal $beforeHash (Get-TestFileHash -Path $configPath) 'verification must not change config bytes'
         Assert-Equal $beforeWrite (Get-Item -LiteralPath $configPath).LastWriteTimeUtc 'verification must not touch config timestamp'
+
+        $chatWrapperPath = Join-Path $poolDir 'chat-current-account.ps1'
+        Remove-Item -LiteralPath $chatWrapperPath -Force
+        $previousPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $missingChatOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -AccountDirectory $accountDirectory -RuntimeRoot $runtimeRoot -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
+        $missingChatExit = $LASTEXITCODE
+        $ErrorActionPreference = $previousPreference
+        Assert-True ($missingChatExit -ne 0) 'missing installed chat wrapper must fail verification'
+        Assert-True ($missingChatOutput -match '(?i)account-pool|runtime file|not found') 'missing chat wrapper error must be actionable'
+        Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\Invoke-CockpitChat.ps1') -Destination $chatWrapperPath
 
         Write-GptToImageUtf8NoBom -Path $configPath -Content ("$block`n`n$block`n")
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $duplicateOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
+        $duplicateOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -AccountDirectory $accountDirectory -RuntimeRoot $runtimeRoot -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
         $duplicateExit = $LASTEXITCODE
         $ErrorActionPreference = $previousPreference
         Assert-True ($duplicateExit -ne 0) 'duplicate managed blocks must fail verification'
@@ -534,21 +580,21 @@ Invoke-Test 'Verifier is read-only and detects broken installations' {
 
         Write-GptToImageUtf8NoBom -Path $configPath -Content ("$block`n")
         Remove-Item -LiteralPath $proxyPath -Force
-        $missingProxyHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
+        $missingProxyHash = Get-TestFileHash -Path $configPath
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $missingProxyOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
+        $missingProxyOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -AccountDirectory $accountDirectory -RuntimeRoot $runtimeRoot -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
         $missingProxyExit = $LASTEXITCODE
         $ErrorActionPreference = $previousPreference
         Assert-True ($missingProxyExit -ne 0) 'missing MCP proxy must fail verification'
         Assert-True ($missingProxyOutput -match '(?i)proxy|not found|missing') 'missing-proxy error must be actionable'
-        Assert-Equal $missingProxyHash (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash 'failed proxy verification must not modify config'
+        Assert-Equal $missingProxyHash (Get-TestFileHash -Path $configPath) 'failed proxy verification must not modify config'
 
         Copy-Item -LiteralPath (Join-Path $repoRoot 'scripts\chatgpt-bridge-mcp-proxy.mjs') -Destination $proxyPath
         Remove-Item -LiteralPath $cliPath -Force
         $previousPreference = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        $missingOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
+        $missingOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File $verifier -InstallDir $installDir -AccountDirectory $accountDirectory -RuntimeRoot $runtimeRoot -CodexHome $codexHome -NodePath $node -SkipDoctor 2>&1 | Out-String
         $missingExit = $LASTEXITCODE
         $ErrorActionPreference = $previousPreference
         Assert-True ($missingExit -ne 0) 'missing bridge CLI must fail verification'
@@ -609,11 +655,11 @@ Invoke-Test 'Uninstaller WhatIf writes nothing and rejects drive roots' {
         Write-GptToImageUtf8NoBom -Path (Join-Path $installDir 'keep.txt') -Content 'installed'
         $block = New-GptToImageManagedBlock -NodePath 'C:\node.exe' -ProxyPath (Join-Path $installDir 'gpttoimage-mcp-proxy.mjs') -CliPath (Join-Path $installDir 'cli.js')
         Write-GptToImageUtf8NoBom -Path $configPath -Content ("$block`n")
-        $hash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
+        $hash = Get-TestFileHash -Path $configPath
         $uninstaller = Join-Path $repoRoot 'uninstall.ps1'
 
         & $uninstaller -InstallDir $installDir -CodexHome $codexHome -RemoveFiles -WhatIf -Confirm:$false | Out-Null
-        Assert-Equal $hash (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash 'uninstall WhatIf must preserve config'
+        Assert-Equal $hash (Get-TestFileHash -Path $configPath) 'uninstall WhatIf must preserve config'
         Assert-True (Test-Path -LiteralPath $installDir -PathType Container) 'uninstall WhatIf must preserve files'
 
         $driveRoot = [IO.Path]::GetPathRoot($root)

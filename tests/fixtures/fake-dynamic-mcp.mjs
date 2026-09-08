@@ -57,6 +57,7 @@ lines.on('line', (line) => {
     return;
   }
   if (message.method === 'tools/list') {
+    if (flags.has('--exit-on-list')) process.exit(7);
     reply(message.id, { tools });
     return;
   }

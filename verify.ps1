@@ -1,6 +1,9 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'gpttoimage\chatgpt-bridge'),
+    [string]$PoolInstallDir,
+    [string]$AccountDirectory = 'D:\CodexTools\codexID',
+    [string]$RuntimeRoot = (Join-Path $env:LOCALAPPDATA 'gpttoimage\session-runtime'),
     [string]$CodexHome = (Join-Path $env:USERPROFILE '.codex'),
     [switch]$SkipDoctor,
     [string]$NodePath
@@ -33,11 +36,28 @@ function Invoke-VerificationCheck {
 }
 
 $installPath = Resolve-VerifyPath -Path $InstallDir
+$poolPath = if ([string]::IsNullOrWhiteSpace($PoolInstallDir)) {
+    if ($PSBoundParameters.ContainsKey('InstallDir')) {
+        Join-Path $installPath 'account-pool'
+    }
+    else {
+        'D:\CodexTools\gpttoimage-session'
+    }
+}
+else {
+    Resolve-VerifyPath -Path $PoolInstallDir
+}
+$accountPath = Resolve-VerifyPath -Path $AccountDirectory
+$runtimeRootPath = Resolve-VerifyPath -Path $RuntimeRoot
 $codexPath = Resolve-VerifyPath -Path $CodexHome
 $configPath = Join-Path $codexPath 'config.toml'
 $manifestPath = Join-Path $installPath 'package.json'
 $proxyPath = Join-Path $installPath 'gpttoimage-mcp-proxy.mjs'
 $bridgeCliPath = Join-Path $installPath 'node_modules\chatgpt-bridge\dist\cli.js'
+$poolRunnerPath = Join-Path $poolPath 'invoke-pool-mcp.ps1'
+$poolImageEntryPath = Join-Path $poolPath 'generate-current-account.ps1'
+$poolChatEntryPath = Join-Path $poolPath 'chat-current-account.ps1'
+$poolClientPath = Join-Path $poolPath 'pool-tool-client.mjs'
 $verifierPath = Join-Path $PSScriptRoot 'scripts\verify-mcp.mjs'
 $resolvedNode = $null
 $bridgeVersion = $null
@@ -81,11 +101,27 @@ Invoke-VerificationCheck -Name 'Bridge CLI entry' -Action {
     Write-Host "       $bridgeCliPath"
 }
 
-Invoke-VerificationCheck -Name 'Dynamic MCP chat proxy' -Action {
+Invoke-VerificationCheck -Name 'Account-pool MCP proxy' -Action {
     if (-not (Test-Path -LiteralPath $proxyPath -PathType Leaf)) {
         throw "MCP proxy not found: $proxyPath"
     }
     Write-Host "       $proxyPath"
+}
+
+Invoke-VerificationCheck -Name 'Cockpit account-pool runtime' -Action {
+    foreach ($required in @(
+        $poolRunnerPath,
+        $poolImageEntryPath,
+        $poolChatEntryPath,
+        $poolClientPath,
+        (Join-Path $poolPath 'CockpitImage.psm1'),
+        (Join-Path $poolPath 'CockpitPool.psm1')
+    )) {
+        if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+            throw "Account-pool runtime file not found: $required"
+        }
+    }
+    Write-Host "       $poolPath"
 }
 
 Invoke-VerificationCheck -Name 'Managed Codex MCP configuration' -Action {
@@ -101,7 +137,13 @@ Invoke-VerificationCheck -Name 'Managed Codex MCP configuration' -Action {
     if ($begin -ne 1 -or $end -ne 1) {
         throw "Expected exactly one managed block; found begin=$begin end=$end."
     }
-    $expected = New-GptToImageManagedBlock -NodePath $resolvedNode -ProxyPath $proxyPath -CliPath $bridgeCliPath
+    $expected = New-GptToImageManagedBlock `
+        -NodePath $resolvedNode `
+        -ProxyPath $proxyPath `
+        -CliPath $bridgeCliPath `
+        -PoolRunnerPath $poolRunnerPath `
+        -AccountDirectory $accountPath `
+        -RuntimeRoot $runtimeRootPath
     if (-not $config.Contains($expected)) {
         throw 'Managed block paths or timeout settings do not match this installation.'
     }
@@ -112,14 +154,33 @@ $previousCodexHome = $env:CODEX_HOME
 try {
     $env:CODEX_HOME = $codexPath
     if (-not $SkipDoctor) {
-        Invoke-VerificationCheck -Name 'chatgpt-bridge doctor' -Action {
-            if (-not (Test-Path -LiteralPath $bridgeCliPath -PathType Leaf)) {
-                throw "Bridge CLI not found: $bridgeCliPath"
+        Invoke-VerificationCheck -Name 'Cockpit account-pool scan' -Action {
+            if (-not (Test-Path -LiteralPath $poolImageEntryPath -PathType Leaf)) {
+                throw "Account-pool image wrapper not found: $poolImageEntryPath"
             }
             if ([string]::IsNullOrWhiteSpace($resolvedNode)) {
-                throw 'Cannot run doctor because Node.js resolution failed.'
+                throw 'Cannot scan the account pool because Node.js resolution failed.'
             }
-            Invoke-GptToImageProcess -FilePath $resolvedNode -ArgumentList @($bridgeCliPath, 'doctor') -WorkingDirectory $installPath | Out-Host
+            $powershellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            Invoke-GptToImageProcess -FilePath $powershellPath -ArgumentList @(
+                '-NoProfile'
+                '-NonInteractive'
+                '-ExecutionPolicy'
+                'Bypass'
+                '-File'
+                $poolImageEntryPath
+                '-Prompt'
+                'gpttoimage verification'
+                '-Out'
+                (Join-Path $installPath 'account-pool-dry-run.png')
+                '-DryRun'
+                '-AccountDirectory'
+                $accountPath
+                '-NodePath'
+                $resolvedNode
+                '-BridgeCliPath'
+                $bridgeCliPath
+            ) -WorkingDirectory $installPath | Out-Host
         }
     }
 
@@ -142,6 +203,9 @@ try {
             '--timeout'
             '30000'
             "--server-arg=--cli=$bridgeCliPath"
+            "--server-arg=--pool-runner=$poolRunnerPath"
+            "--server-arg=--account-directory=$accountPath"
+            "--server-arg=--runtime-root=$runtimeRootPath"
         ) -WorkingDirectory $installPath | Out-Host
     }
 }

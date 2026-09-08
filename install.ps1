@@ -1,6 +1,9 @@
 [CmdletBinding(SupportsShouldProcess)]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'gpttoimage\chatgpt-bridge'),
+    [string]$PoolInstallDir,
+    [string]$AccountDirectory = 'D:\CodexTools\codexID',
+    [string]$RuntimeRoot = (Join-Path $env:LOCALAPPDATA 'gpttoimage\session-runtime'),
     [string]$CodexHome = (Join-Path $env:USERPROFILE '.codex'),
     [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')]
     [string]$BridgeVersion = '0.3.0',
@@ -33,16 +36,45 @@ function Resolve-ExplicitExecutable {
 }
 
 $installPath = Resolve-InstallerPath -Path $InstallDir
+$poolPath = if ([string]::IsNullOrWhiteSpace($PoolInstallDir)) {
+    if ($PSBoundParameters.ContainsKey('InstallDir')) {
+        Join-Path $installPath 'account-pool'
+    }
+    else {
+        'D:\CodexTools\gpttoimage-session'
+    }
+}
+else {
+    Resolve-InstallerPath -Path $PoolInstallDir
+}
+$accountPath = Resolve-InstallerPath -Path $AccountDirectory
+$runtimeRootPath = Resolve-InstallerPath -Path $RuntimeRoot
 $codexPath = Resolve-InstallerPath -Path $CodexHome
 $sourceProxyPath = Join-Path $PSScriptRoot 'scripts\chatgpt-bridge-mcp-proxy.mjs'
+$poolSources = [ordered]@{
+    'CockpitImage.psm1' = Join-Path $PSScriptRoot 'scripts\CockpitImage.psm1'
+    'CockpitPool.psm1' = Join-Path $PSScriptRoot 'scripts\CockpitPool.psm1'
+    'generate-current-account.ps1' = Join-Path $PSScriptRoot 'scripts\Invoke-CockpitImage.ps1'
+    'chat-current-account.ps1' = Join-Path $PSScriptRoot 'scripts\Invoke-CockpitChat.ps1'
+    'invoke-pool-mcp.ps1' = Join-Path $PSScriptRoot 'scripts\Invoke-PoolMcp.ps1'
+    'pool-tool-client.mjs' = Join-Path $PSScriptRoot 'scripts\pool-tool-client.mjs'
+}
 $configPath = Join-Path $codexPath 'config.toml'
-$authPath = Join-Path $codexPath 'auth.json'
 $installRoot = [IO.Path]::GetPathRoot($installPath)
 if ($installPath.TrimEnd('\', '/') -eq $installRoot.TrimEnd('\', '/')) {
     throw "InstallDir cannot be a drive root: $installPath"
 }
+$poolRoot = [IO.Path]::GetPathRoot($poolPath)
+if ($poolPath.TrimEnd('\', '/') -eq $poolRoot.TrimEnd('\', '/')) {
+    throw "PoolInstallDir cannot be a drive root: $poolPath"
+}
 if (-not (Test-Path -LiteralPath $sourceProxyPath -PathType Leaf)) {
     throw "MCP proxy source not found: $sourceProxyPath"
+}
+foreach ($source in $poolSources.Values) {
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+        throw "Account pool source not found: $source"
+    }
 }
 
 $resolvedNode = Resolve-ExplicitExecutable -ExplicitPath $NodePath -FallbackName 'node.exe'
@@ -55,11 +87,7 @@ if ([int]$Matches[1] -lt 22) {
     throw "Node.js 22 or newer is required; found $nodeVersionText"
 }
 
-if (-not $SkipDoctor -and -not (Test-Path -LiteralPath $authPath -PathType Leaf)) {
-    throw "Codex OAuth file not found: $authPath. Sign in to Codex first."
-}
-
-$installApproved = $PSCmdlet.ShouldProcess($installPath, "Install chatgpt-bridge@$BridgeVersion")
+$installApproved = $PSCmdlet.ShouldProcess("$installPath and $poolPath", "Install chatgpt-bridge@$BridgeVersion with Cockpit account-pool routing")
 $configApproved = $PSCmdlet.ShouldProcess($configPath, 'Register chatgpt_bridge MCP server')
 if (-not ($installApproved -and $configApproved)) {
     Write-Host "Install target: $installPath"
@@ -70,6 +98,7 @@ if (-not ($installApproved -and $configApproved)) {
 $runtimeManifestPath = Join-Path $installPath 'package.json'
 $installedProxyPath = Join-Path $installPath 'gpttoimage-mcp-proxy.mjs'
 $bridgeCliPath = Join-Path $installPath 'node_modules\chatgpt-bridge\dist\cli.js'
+$installedPoolRunner = Join-Path $poolPath 'invoke-pool-mcp.ps1'
 $verifierPath = Join-Path $PSScriptRoot 'scripts\verify-mcp.mjs'
 $temporaryConfigPath = Join-Path $codexPath ("config.toml.gpttoimage-{0}.tmp" -f [guid]::NewGuid().ToString('N'))
 $configExisted = Test-Path -LiteralPath $configPath -PathType Leaf
@@ -94,10 +123,33 @@ try {
         throw "Installed bridge CLI not found: $bridgeCliPath"
     }
     Copy-Item -LiteralPath $sourceProxyPath -Destination $installedProxyPath -Force -ErrorAction Stop
+    [void][IO.Directory]::CreateDirectory($poolPath)
+    foreach ($name in $poolSources.Keys) {
+        Copy-Item -LiteralPath $poolSources[$name] -Destination (Join-Path $poolPath $name) -Force -ErrorAction Stop
+    }
 
     if (-not $SkipDoctor) {
-        Write-Host 'Running chatgpt-bridge doctor...'
-        Invoke-GptToImageProcess -FilePath $resolvedNode -ArgumentList @($bridgeCliPath, 'doctor') -WorkingDirectory $installPath | Out-Host
+        Write-Host 'Checking Cockpit account pool...'
+        $powershellPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        Invoke-GptToImageProcess -FilePath $powershellPath -ArgumentList @(
+            '-NoProfile'
+            '-NonInteractive'
+            '-ExecutionPolicy'
+            'Bypass'
+            '-File'
+            (Join-Path $poolPath 'generate-current-account.ps1')
+            '-Prompt'
+            'gpttoimage install check'
+            '-Out'
+            (Join-Path $installPath 'account-pool-dry-run.png')
+            '-DryRun'
+            '-AccountDirectory'
+            $accountPath
+            '-NodePath'
+            $resolvedNode
+            '-BridgeCliPath'
+            $bridgeCliPath
+        ) -WorkingDirectory $installPath | Out-Host
     }
 
     $existingConfig = if ($configExisted) {
@@ -106,7 +158,13 @@ try {
     else {
         ''
     }
-    $managedBlock = New-GptToImageManagedBlock -NodePath $resolvedNode -ProxyPath $installedProxyPath -CliPath $bridgeCliPath
+    $managedBlock = New-GptToImageManagedBlock `
+        -NodePath $resolvedNode `
+        -ProxyPath $installedProxyPath `
+        -CliPath $bridgeCliPath `
+        -PoolRunnerPath $installedPoolRunner `
+        -AccountDirectory $accountPath `
+        -RuntimeRoot $runtimeRootPath
     $updatedConfig = Set-GptToImageManagedBlock -ConfigText $existingConfig -ManagedBlock $managedBlock
 
     [void][IO.Directory]::CreateDirectory($codexPath)
@@ -132,10 +190,15 @@ try {
         '--timeout'
         '30000'
         "--server-arg=--cli=$bridgeCliPath"
+        "--server-arg=--pool-runner=$installedPoolRunner"
+        "--server-arg=--account-directory=$accountPath"
+        "--server-arg=--runtime-root=$runtimeRootPath"
     ) -WorkingDirectory $installPath | Out-Host
 
     Write-Host "Installed chatgpt-bridge version: $BridgeVersion"
     Write-Host "Installed MCP proxy: $installedProxyPath"
+    Write-Host "Installed account-pool runtime: $poolPath"
+    Write-Host "Account directory: $accountPath"
     Write-Host "Codex config: $configPath"
     if ($backupPath) { Write-Host "Config backup: $backupPath" }
     Write-Host 'Restart Codex before using chatgpt_bridge.'

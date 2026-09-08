@@ -11,13 +11,19 @@ param(
     [ValidateRange(1, 2147483647)][Nullable[int]]$AccountIndex,
     [ValidateRange(1, 86400)][int]$QueueTimeoutSeconds = 600,
     [string]$RuntimeDirectory = (Join-Path $env:LOCALAPPDATA 'gpttoimage\session-runtime'),
-    [string]$NodePath = 'C:\Users\xun\AppData\Local\Programs\nodejs\node.exe',
-    [string]$BridgeCliPath = 'D:\Desktop\AI\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js'
+    [string]$NodePath,
+    [string]$BridgeCliPath = (Join-Path $env:LOCALAPPDATA 'gpttoimage\chatgpt-bridge\node_modules\chatgpt-bridge\dist\cli.js')
 )
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'CockpitImage.psm1') -Force -ErrorAction Stop
 Import-Module (Join-Path $PSScriptRoot 'CockpitPool.psm1') -Force -ErrorAction Stop
+
+if ([string]::IsNullOrWhiteSpace($NodePath)) {
+    $nodeCommand = Get-Command node.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $nodeCommand) { throw 'Required executable not found: node.exe' }
+    $NodePath = $nodeCommand.Source
+}
 
 try {
     $parameters = @{
